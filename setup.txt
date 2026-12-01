@@ -1,0 +1,49 @@
+#!/bin/bash
+# One-step setup for the Kalshi dashboard on a fresh Ubuntu droplet.
+set -e
+export DEBIAN_FRONTEND=noninteractive
+REPO=https://raw.githubusercontent.com/carsonlittlejohn/Kalshi-bot/main
+
+echo ">>> 1/4 Installing Python..."
+apt-get update -q
+apt-get install -y -q python3 python3-cryptography curl ufw
+
+echo ">>> 2/4 Downloading the dashboard..."
+mkdir -p /opt/kalshi
+curl -fsSL $REPO/kalshi_dashboard.py -o /opt/kalshi/kalshi_dashboard.py
+
+cat > /etc/systemd/system/kalshi.service <<'EOF'
+[Unit]
+Description=Kalshi 15m recorder
+After=network-online.target
+[Service]
+WorkingDirectory=/opt/kalshi
+Environment=HOST=0.0.0.0
+ExecStart=/usr/bin/python3 /opt/kalshi/kalshi_dashboard.py
+Restart=always
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now kalshi
+
+echo ">>> 3/4 Locking the server so only your devices can see it..."
+ufw allow OpenSSH >/dev/null
+ufw --force enable >/dev/null
+
+echo ">>> 4/4 Installing Tailscale..."
+curl -fsSL https://tailscale.com/install.sh | sh
+ufw allow in on tailscale0 >/dev/null
+echo ""
+echo "=========================================================="
+echo " OPEN THE LINK BELOW AND SIGN IN (same account as your phone)"
+echo "=========================================================="
+tailscale up
+
+IP=$(tailscale ip -4)
+echo ""
+echo "=========================================================="
+echo " DONE. Dashboard status: $(systemctl is-active kalshi)"
+echo " On your phone (Tailscale app ON), open:"
+echo "    http://$IP:8787"
+echo "=========================================================="
