@@ -1,0 +1,47 @@
+#!/bin/bash
+# Installs the SMC scalper (paper) next to the Kalshi dashboard.
+set -e
+REPO=https://raw.githubusercontent.com/carsonlittlejohn/Kalshi-bot/main
+mkdir -p /opt/kalshi
+curl -fsSL $REPO/smc_bot.txt -o /opt/kalshi/smc_bot.py
+
+echo ""
+echo "Paste your Alpaca PAPER API keys (from app.alpaca.markets)."
+read -r -p "API Key ID: " KEY < /dev/tty
+read -r -p "Secret Key: " SECRET < /dev/tty
+read -r -p "Lucid plan - type pro or flex [pro]: " PLAN < /dev/tty
+PLAN=${PLAN:-pro}
+
+cat > /opt/kalshi/smc.env <<EOV
+ALPACA_KEY=$KEY
+ALPACA_SECRET=$SECRET
+LUCID_PLAN=$PLAN
+HOST=0.0.0.0
+PORT=8788
+EOV
+chmod 600 /opt/kalshi/smc.env
+
+cat > /etc/systemd/system/smc.service <<'EOV'
+[Unit]
+Description=SMC scalper paper bot
+After=network-online.target
+[Service]
+WorkingDirectory=/opt/kalshi
+EnvironmentFile=/opt/kalshi/smc.env
+ExecStart=/usr/bin/python3 /opt/kalshi/smc_bot.py
+Restart=always
+RestartSec=30
+[Install]
+WantedBy=multi-user.target
+EOV
+systemctl daemon-reload
+systemctl enable smc >/dev/null 2>&1
+systemctl restart smc
+sleep 3
+echo ""
+echo "=========================================================="
+echo " SMC bot status: $(systemctl is-active smc)"
+echo " Open on your phone (Tailscale ON):"
+echo "    http://$(tailscale ip -4 2>/dev/null | head -1):8788"
+echo " First backtest download takes about 5 minutes."
+echo "=========================================================="
