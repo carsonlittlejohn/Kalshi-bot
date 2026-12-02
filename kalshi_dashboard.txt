@@ -103,7 +103,14 @@ def s_combo(c):
 
 # Dec 2 2026: combo and its 10c/15c stop-loss versions switched off. The stops sold 60-70% of trades early,
 # turning winners into losers, and combo lost because momentum_55's entries do. History stays in the ledger.
-STRATEGIES = {"late_leader": s_late_leader, "momentum_55": s_momentum_55}
+def s_late_far(c):
+    """late_leader, but only when BTC is 0.15%+ from target (2-4 min left, 60-88c).
+    Added Dec 2 2026: the only version positive over the 30-day backfill (+2.7c, 66 trades). On trial."""
+    if c["dist"] is None or abs(c["dist"]) < 0.15:
+        return None
+    return s_late_leader(c)
+
+STRATEGIES = {"late_leader": s_late_leader, "late_far": s_late_far, "momentum_55": s_momentum_55}
 # Stop-loss test (paper): strategy name -> cents. Empty = no stops.
 STOPS = {}
 
