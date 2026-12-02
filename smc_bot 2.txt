@@ -1,0 +1,651 @@
+"""
+SMC scalper: 15-minute point of interest + 1-minute change-of-character / fair-value-gap entry.
+Backtest on years of 1-minute data + live paper bot, scored against Lucid Trading 50K rules.
+
+Mechanical version of the strategy (long side; shorts are the mirror image):
+  1. POINT OF INTEREST (15m context): price taps an unmitigated 15m bullish fair value gap,
+     or sweeps below the previous day's low. That arms a long setup for 60 minutes.
+  2. CHANGE OF CHARACTER (1m): after the tap, price makes a low (the sweep low), then a
+     1m candle CLOSES above the last 1m swing high that formed before that low.
+  3. FAIR VALUE GAP + DISCOUNT (1m): the up-move leaves a 1m bullish FVG whose midpoint sits
+     at or below 50% of the move (discount); the one closest to the 61.8% level is used.
+  4. ENTRY at the FVG midpoint (limit). STOP just below the sweep low. TARGET 2R (tested best).
+  5. BREAK-EVEN: once a 1m candle closes above the move's high (break of structure),
+     the stop moves to entry.
+  Only during the New York morning window; max 3 trades per symbol per day; flat by 3:55 PM ET.
+
+Not automatable from the video, so left out: hand-drawn trend lines ("liquidity inflection
+levels") and the paid trailing method.
+
+Data: Alpaca (free). QQQ stands in for Nasdaq (MNQ), GLD for gold (MGC).
+Settings: environment variables (see CONFIG).
+"""
+import json, math, os, threading, time
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.request import Request, urlopen
+from urllib.parse import urlencode
+
+ET = ZoneInfo("America/New_York")
+
+# ============================ CONFIG ============================
+def env(name, default):
+    v = os.environ.get(name)
+    return default if v is None else type(default)(v)
+
+ALPACA_KEY     = env("ALPACA_KEY", "")
+ALPACA_SECRET  = env("ALPACA_SECRET", "")
+HOST           = env("HOST", "127.0.0.1")
+PORT           = env("PORT", 8788)
+SYMBOLS        = [s.strip().upper() for s in env("SYMBOLS", "QQQ,GLD").split(",") if s.strip()]
+LUCID_PLAN     = env("LUCID_PLAN", "pro")        # "pro" or "flex"
+RISK_DOLLARS   = env("RISK_DOLLARS", 250.0)      # $ risked per trade
+RR             = env("RR", 2.0)                  # target in R
+SETUPS         = env("SETUPS", "sweeps")         # "sweeps" = previous-day high/low sweeps only; "all" adds 15m FVG taps
+ENTRY_START    = env("ENTRY_START", "09:30")     # ET
+ENTRY_END      = env("ENTRY_END", "11:30")       # ET
+MAX_TRADES_DAY = env("MAX_TRADES_DAY", 3)        # per symbol
+POI_MINUTES    = env("POI_MINUTES", 60)          # how long a POI tap stays armed
+PENDING_MIN    = env("PENDING_MIN", 30)          # how long an unfilled entry waits
+MIN_STOP_PCT   = env("MIN_STOP_PCT", 0.04)       # skip stops tighter than this % of price
+MAX_STOP_PCT   = env("MAX_STOP_PCT", 0.80)
+BACKTEST_DAYS  = env("BACKTEST_DAYS", 730)       # calendar days of history
+COST_PER_MICRO = env("COST_PER_MICRO", 1.00)     # $ commission+fees per micro, round trip
+SLIP_TICKS     = env("SLIP_TICKS", 1)            # extra ticks lost on stop-outs
+# ETF -> (futures, futures/ETF price ratio, $ per point per micro, $ per tick per micro)
+FUT = {"QQQ": ("MNQ", 41.0, 2.0, 0.50), "GLD": ("MGC", 10.9, 10.0, 1.00),
+       "SPY": ("MES", 10.0, 5.0, 1.25)}
+PLANS = {  # Lucid 50K
+    "pro":  {"name": "LucidPro 50K",  "target": 3000, "mll": 2000, "dll": 1200, "consistency": None, "max_micros": 40},
+    "flex": {"name": "LucidFlex 50K", "target": 3000, "mll": 2000, "dll": None, "consistency": 0.50, "max_micros": 40},
+}
+PLAN = PLANS.get(LUCID_PLAN, PLANS["pro"])
+# =================================================================
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.path.join(HERE, "data")
+os.makedirs(DATA, exist_ok=True)
+LIVE_FILE = os.path.join(DATA, "smc_live_trades.json")
+lock = threading.Lock()
+STATUS = {"backtest": "waiting", "live": "waiting", "error": None}
+BT = {}            # backtest results
+LIVE = {"engines": {}, "trades": []}
+
+
+def hm(s):
+    h, m = s.split(":")
+    return int(h) * 60 + int(m)
+
+ENTRY_A, ENTRY_B = hm(ENTRY_START), hm(ENTRY_END)
+RTH_A, RTH_B, FLAT_AT = 9 * 60 + 30, 16 * 60, 15 * 60 + 55
+
+
+# ============================ data ============================
+def alpaca_get(url):
+    req = Request(url, headers={"APCA-API-KEY-ID": ALPACA_KEY, "APCA-API-SECRET-KEY": ALPACA_SECRET,
+                                "Accept": "application/json", "User-Agent": "smc-bot/1.0"})
+    with urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+def iso(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def fetch_bars(sym, start, end, feed):
+    """1-minute bars [t, o, h, l, c], regular trading hours only."""
+    out, token = [], None
+    while True:
+        q = {"timeframe": "1Min", "start": iso(start), "end": iso(end), "limit": 10000,
+             "feed": feed, "adjustment": "split", "sort": "asc"}
+        if token:
+            q["page_token"] = token
+        d = alpaca_get(f"https://data.alpaca.markets/v2/stocks/{sym}/bars?" + urlencode(q))
+        for b in d.get("bars") or []:
+            t = datetime.fromisoformat(b["t"].replace("Z", "+00:00")).timestamp()
+            m = et_min(t)
+            if RTH_A <= m < RTH_B:
+                out.append([t, b["o"], b["h"], b["l"], b["c"]])
+        token = d.get("next_page_token")
+        if not token:
+            return out
+        time.sleep(0.35)
+
+def et_min(t):
+    d = datetime.fromtimestamp(t, ET)
+    return d.hour * 60 + d.minute
+
+def et_date(t):
+    return datetime.fromtimestamp(t, ET).date().isoformat()
+
+def load_history(sym):
+    """Cached SIP history, topped up to 16 minutes ago (free-plan limit)."""
+    path = os.path.join(DATA, f"bars_{sym}.json")
+    bars = []
+    try:
+        with open(path) as f:
+            bars = json.load(f)
+    except Exception:
+        pass
+    end = datetime.now(timezone.utc) - timedelta(minutes=16)
+    start = datetime.fromtimestamp(bars[-1][0] + 60, timezone.utc) if bars else end - timedelta(days=BACKTEST_DAYS)
+    if start < end:
+        new = fetch_bars(sym, start, end, "sip")
+        bars += [b for b in new if not bars or b[0] > bars[-1][0]]
+        cutoff = (end - timedelta(days=BACKTEST_DAYS)).timestamp()
+        bars = [b for b in bars if b[0] >= cutoff]
+        with open(path, "w") as f:
+            json.dump(bars, f)
+    return bars
+
+
+# ============================ strategy engine ============================
+class Engine:
+    """Processes 1-minute bars one at a time. Same code for backtest and live."""
+
+    def __init__(self, sym, record=True):
+        self.sym = sym
+        self.fut = FUT.get(sym, (sym, 1.0, 1.0, 0.01))
+        self.record = record
+        self.trades = []
+        self.day = None
+        self.prev = None                     # previous day's bars
+        self.b15, self.cur15, self.fvg15 = [], None, []
+        self.new_day_state()
+        self.state_text = "Waiting for first bar"
+
+    def new_day_state(self):
+        self.t, self.o, self.h, self.l, self.c = [], [], [], [], []
+        self.sw_hi, self.sw_lo = [], []      # (index, price)
+        self.poi = {1: None, -1: None}
+        self.pending = None
+        self.pos = None
+        self.n_trades = 0
+        self.losses = 0
+        self.swept = {1: False, -1: False}
+        self.pdh = self.pdl = None
+        if self.prev:
+            self.pdh = max(b[2] for b in self.prev)
+            self.pdl = min(b[3] for b in self.prev)
+
+    # mirrored price views: side +1 uses prices as-is, side -1 uses negated prices
+    def H(self, i, s): return self.h[i] if s > 0 else -self.l[i]
+    def L(self, i, s): return self.l[i] if s > 0 else -self.h[i]
+
+    def process(self, bar):
+        t, o, h, l, c = bar
+        d = et_date(t)
+        if d != self.day:
+            if self.day is not None:
+                self.close15()
+                if self.pos:
+                    self.exit(self.c[-1], "end of day", self.t[-1])
+                self.prev = list(zip(self.t, self.o, self.h, self.l, self.c))
+            self.day = d
+            self.new_day_state()
+        m = et_min(t)
+        self.update15(t, o, h, l, c, m)
+        self.t.append(t); self.o.append(o); self.h.append(h); self.l.append(l); self.c.append(c)
+        n = len(self.c) - 1
+        self.update_swings(n)
+        if self.pos:
+            self.manage(n)
+        elif self.pending:
+            self.check_fill(n)
+        if self.pos and m >= FLAT_AT:
+            self.exit(c, "flat 3:55 PM", t)
+        in_window = ENTRY_A <= m < ENTRY_B
+        if in_window and not self.pos and not self.pending and self.n_trades < MAX_TRADES_DAY and self.losses < 2:
+            self.arm_pois(n)
+            for s in (1, -1):
+                if self.poi[s] and not self.pending:
+                    self.look_for_setup(n, s)
+        if not in_window:
+            self.poi = {1: None, -1: None}
+            if self.pending and m >= ENTRY_B:
+                self.pending = None
+        self.describe(m)
+
+    # ---------- 15m context ----------
+    def update15(self, t, o, h, l, c, m):
+        bucket = (m - RTH_A) // 15
+        if self.cur15 and self.cur15["b"] != bucket:
+            self.close15()
+        if not self.cur15:
+            self.cur15 = {"b": bucket, "t": t, "o": o, "h": h, "l": l, "c": c}
+        else:
+            k = self.cur15
+            k["h"], k["l"], k["c"] = max(k["h"], h), min(k["l"], l), c
+
+    def close15(self):
+        k = self.cur15
+        if not k:
+            return
+        self.cur15 = None
+        self.b15.append(k)
+        self.b15 = self.b15[-300:]
+        for g in self.fvg15:                       # invalidate on a 15m close through the gap
+            if not g["dead"] and ((g["s"] > 0 and k["c"] < g["lo"]) or (g["s"] < 0 and k["c"] > g["hi"])):
+                g["dead"] = True
+        if len(self.b15) >= 3:
+            a, z = self.b15[-3], self.b15[-1]
+            if z["l"] > a["h"]:
+                self.fvg15.append({"s": 1, "lo": a["h"], "hi": z["l"], "t": z["t"], "dead": False, "used": False})
+            if z["h"] < a["l"]:
+                self.fvg15.append({"s": -1, "lo": z["h"], "hi": a["l"], "t": z["t"], "dead": False, "used": False})
+        cutoff = k["t"] - 5 * 86400
+        self.fvg15 = [g for g in self.fvg15 if g["t"] >= cutoff and not g["dead"]][-40:]
+
+    def arm_pois(self, n):
+        h, l, t = self.h[n], self.l[n], self.t[n]
+        for g in self.fvg15:
+            if g["used"] or g["dead"]:
+                continue
+            if l <= g["hi"] and h >= g["lo"]:
+                g["used"] = True
+                self.set_poi(g["s"], n, f"15m {'bullish' if g['s'] > 0 else 'bearish'} FVG {g['lo']:.2f}-{g['hi']:.2f}")
+        if self.pdl is not None and not self.swept[1] and l < self.pdl:
+            self.swept[1] = True
+            self.set_poi(1, n, f"swept previous-day low {self.pdl:.2f}")
+        if self.pdh is not None and not self.swept[-1] and h > self.pdh:
+            self.swept[-1] = True
+            self.set_poi(-1, n, f"swept previous-day high {self.pdh:.2f}")
+
+    def set_poi(self, s, n, src):
+        if SETUPS == "sweeps" and "FVG" in src:
+            return
+        if self.poi[s]:
+            return
+        self.poi[s] = {"start": n, "exp": self.t[n] + POI_MINUTES * 60, "src": src,
+                       "lo": self.L(n, s), "lo_i": n}
+
+    # ---------- 1m structure ----------
+    def update_swings(self, n):
+        k = n - 2
+        if k < 2:
+            return
+        h, l = self.h, self.l
+        if h[k] > max(h[k - 2], h[k - 1]) and h[k] >= max(h[k + 1], h[k + 2]):
+            self.sw_hi.append((k, h[k]))
+        if l[k] < min(l[k - 2], l[k - 1]) and l[k] <= min(l[k + 1], l[k + 2]):
+            self.sw_lo.append((k, l[k]))
+
+    def look_for_setup(self, n, s):
+        p = self.poi[s]
+        if self.t[n] > p["exp"]:
+            self.poi[s] = None
+            return
+        if self.L(n, s) < p["lo"]:                 # new extreme = the sweep low (mirrored)
+            p["lo"], p["lo_i"] = self.L(n, s), n
+            return
+        swings = self.sw_hi if s > 0 else self.sw_lo
+        ref = None
+        for i, price in reversed(swings):          # last swing high formed before the low
+            if i < p["lo_i"]:
+                if i >= p["start"] - 30:
+                    ref = (i, price if s > 0 else -price)
+                break
+        if not ref:
+            return
+        close_m = self.c[n] if s > 0 else -self.c[n]
+        if close_m <= ref[1]:
+            return
+        # ---- change of character confirmed ----
+        self.poi[s] = None
+        lo, lo_i = p["lo"], p["lo_i"]
+        hi = max(self.H(i, s) for i in range(lo_i, n + 1))
+        if hi - lo <= 0:
+            return
+        best = None
+        for j in range(max(lo_i + 2, 2), n + 1):
+            if self.L(j, s) > self.H(j - 2, s):    # 1m fair value gap in the move
+                ce = (self.L(j, s) + self.H(j - 2, s)) / 2
+                if ce <= lo + 0.5 * (hi - lo):     # discount
+                    dist = abs(ce - (lo + 0.382 * (hi - lo)))
+                    if not best or dist < best[0]:
+                        best = (dist, ce)
+        if not best:
+            return
+        price = abs(self.c[n])
+        entry = best[1]
+        stop = lo - price * 0.0001
+        risk = entry - stop
+        if risk <= 0 or not (MIN_STOP_PCT / 100 <= risk / price <= MAX_STOP_PCT / 100):
+            return
+        self.pending = {"s": s, "entry": entry, "stop": stop, "target": entry + RR * risk, "risk": risk,
+                        "hi": hi, "lo": lo, "t": self.t[n], "exp": self.t[n] + PENDING_MIN * 60, "src": p["src"]}
+
+    def check_fill(self, n):
+        q, s = self.pending, self.pending["s"]
+        if self.t[n] > q["exp"] or self.H(n, s) >= q["target"]:      # expired, or ran to target without us
+            self.pending = None
+            return
+        if self.L(n, s) <= q["entry"]:
+            self.pending = None
+            self.open_pos(q, n)
+
+    def open_pos(self, q, n):
+        risk_pts = q["risk"] * self.fut[1]
+        micros = min(PLAN["max_micros"], math.floor(RISK_DOLLARS / (risk_pts * self.fut[2]))) if risk_pts > 0 else 0
+        if micros < 1:
+            return
+        self.n_trades += 1
+        self.pos = dict(q, micros=micros, t_fill=self.t[n], be=False)
+        if self.L(n, q["s"]) <= q["stop"]:         # filled and stopped in the same minute
+            self.exit_m(q["stop"], "stop", self.t[n])
+
+    def manage(self, n):
+        p, s = self.pos, self.pos["s"]
+        if self.L(n, s) <= p["stop"]:
+            self.exit_m(p["stop"], "break-even" if p["be"] else "stop", self.t[n])
+        elif self.H(n, s) >= p["target"]:
+            self.exit_m(p["target"], f"target {RR:g}R", self.t[n])
+        elif not p["be"] and (self.c[n] if s > 0 else -self.c[n]) > p["hi"]:
+            p["be"], p["stop"] = True, p["entry"]
+
+    def exit(self, price, why, t):
+        self.exit_m(price if self.pos["s"] > 0 else -price, why, t)
+
+    def exit_m(self, px_m, why, t):
+        p = self.pos
+        self.pos = None
+        s = p["s"]
+        r = (px_m - p["entry"]) / p["risk"]
+        risk_pts = p["risk"] * self.fut[1]
+        pnl = r * p["micros"] * risk_pts * self.fut[2] - p["micros"] * COST_PER_MICRO
+        if why == "stop":
+            pnl -= p["micros"] * self.fut[3] * SLIP_TICKS
+        if pnl < 0:
+            self.losses += 1
+        tr = {"sym": self.sym, "fut": self.fut[0], "side": "LONG" if s > 0 else "SHORT", "src": p["src"],
+              "t_signal": p["t"], "t_fill": p["t_fill"], "t_exit": t, "date": et_date(t),
+              "entry": round(p["entry"] * s, 3), "stop0": round((p["entry"] - p["risk"]) * s, 3),
+              "target": round(p["target"] * s, 3), "exit": round(px_m * s, 3), "why": why,
+              "R": round(r, 3), "micros": p["micros"], "pnl": round(pnl, 2)}
+        self.trades.append(tr)
+        if self.record:
+            with lock:
+                LIVE["trades"].append(tr)
+                save_live()
+
+    def describe(self, m):
+        f = lambda v, s: f"{v * s:.2f}"
+        if self.pos:
+            p = self.pos
+            self.state_text = (f"IN TRADE {('LONG' if p['s'] > 0 else 'SHORT')} {p['micros']} {self.fut[0]} · entry {f(p['entry'], p['s'])}"
+                               f" · stop {f(p['stop'], p['s'])}{' (break-even)' if p['be'] else ''} · target {f(p['target'], p['s'])}")
+        elif self.pending:
+            q = self.pending
+            self.state_text = (f"WAITING FOR FILL {('BUY' if q['s'] > 0 else 'SELL')} limit {f(q['entry'], q['s'])} · stop {f(q['stop'], q['s'])}"
+                               f" · target {f(q['target'], q['s'])} · from {q['src']}")
+        elif any(self.poi.values()):
+            parts = [f"{'LONG' if s > 0 else 'SHORT'} armed ({p['src']}), waiting for 1m change of character"
+                     for s, p in self.poi.items() if p]
+            self.state_text = " · ".join(parts)
+        elif not ENTRY_A <= m < ENTRY_B:
+            self.state_text = f"Outside entry window ({ENTRY_START}-{ENTRY_END} ET)"
+        elif self.n_trades >= MAX_TRADES_DAY or self.losses >= 2:
+            self.state_text = "Done for today (trade or loss limit)"
+        else:
+            live = [g for g in self.fvg15 if not g["dead"] and not g["used"]]
+            self.state_text = f"Scanning: {len(live)} open 15m FVGs · PDH {self.pdh or 0:.2f} · PDL {self.pdl or 0:.2f}"
+
+
+# ============================ Lucid account simulation ============================
+def lucid_run(day_pnls):
+    """day_pnls: list of (date, [trade pnl...]). Returns outcome of one evaluation attempt."""
+    bal = eod_high = best_day = 0.0
+    floor = -PLAN["mll"]
+    for k, (d, pnls) in enumerate(day_pnls, 1):
+        day = 0.0
+        for x in pnls:
+            if PLAN["dll"] and day <= -PLAN["dll"]:
+                break
+            day += x
+            bal += x
+            if bal <= floor:
+                return {"result": "fail", "days": k, "bal": bal}
+        best_day = max(best_day, day)
+        eod_high = max(eod_high, bal)
+        floor = min(eod_high - PLAN["mll"], 100.0)
+        if bal >= PLAN["target"] and (not PLAN["consistency"] or best_day <= PLAN["consistency"] * bal):
+            return {"result": "pass", "days": k, "bal": bal}
+    return {"result": "open", "days": len(day_pnls), "bal": bal, "floor": floor}
+
+def lucid_stats(trades, all_days, max_days=None):
+    """Start an evaluation on every day in the history. No time limit by default (Lucid has none)."""
+    by = {}
+    for tr in trades:
+        by.setdefault(tr["date"], []).append(tr["pnl"])
+    seq = [(d, by.get(d, [])) for d in all_days]
+    res = {"pass": 0, "fail": 0, "open": 0, "days_pass": []}
+    for i in range(len(seq)):
+        window = seq[i:i + max_days] if max_days else seq[i:]
+        if max_days and len(window) < max_days and i > 0:
+            break
+        r = lucid_run(window)
+        res[r["result"]] += 1
+        if r["result"] == "pass":
+            res["days_pass"].append(r["days"])
+    done = res["pass"] + res["fail"]
+    dp = sorted(res["days_pass"])
+    return {"attempts": done, "unfinished": res["open"], "pass_rate": res["pass"] / done if done else None,
+            "fail_rate": res["fail"] / done if done else None, "median_days": dp[len(dp) // 2] if dp else None}
+
+def trade_stats(trades):
+    if not trades:
+        return {"n": 0}
+    rs = [t["R"] for t in trades]
+    wins = [r for r in rs if r > 0.05]
+    losses = [r for r in rs if r < -0.05]
+    cum = peak = mdd = 0.0
+    curve = [0.0]
+    for t in trades:
+        cum += t["pnl"]
+        curve.append(round(cum, 2))
+        peak = max(peak, cum)
+        mdd = max(mdd, peak - cum)
+    gw, gl = sum(t["pnl"] for t in trades if t["pnl"] > 0), -sum(t["pnl"] for t in trades if t["pnl"] < 0)
+    return {"n": len(rs), "win_rate": len(wins) / len(rs), "be_rate": (len(rs) - len(wins) - len(losses)) / len(rs),
+            "avg_R": sum(rs) / len(rs), "total_R": sum(rs), "pnl": cum, "max_dd": mdd,
+            "pf": gw / gl if gl else None, "avg_win_R": sum(wins) / len(wins) if wins else None,
+            "curve": curve[:: max(1, len(curve) // 400)] + [curve[-1]],
+            "per_month": len(rs) / max(1, len({t["date"][:7] for t in trades}))}
+
+
+# ============================ background jobs ============================
+def run_backtest():
+    STATUS["backtest"] = "downloading price history (first run takes a few minutes)"
+    hist, per = {}, {}
+    for sym in SYMBOLS:
+        STATUS["backtest"] = f"downloading {sym} history..."
+        hist[sym] = load_history(sym)
+    STATUS["backtest"] = "running backtest..."
+    all_trades = []
+    days = sorted({et_date(b[0]) for sym in SYMBOLS for b in hist[sym]})
+    for sym in SYMBOLS:
+        e = Engine(sym, record=False)
+        for b in hist[sym]:
+            e.process(b)
+        per[sym] = {"stats": trade_stats(e.trades), "lucid": lucid_stats(e.trades, days)}
+        all_trades += e.trades
+    all_trades.sort(key=lambda t: t["t_exit"])
+    with lock:
+        BT.clear()
+        BT.update({"per": per, "all": trade_stats(all_trades), "lucid": lucid_stats(all_trades, days),
+                   "from": days[0] if days else None, "to": days[-1] if days else None, "days": len(days),
+                   "recent": all_trades[-25:][::-1], "ran": time.time()})
+    STATUS["backtest"] = "done"
+    return hist
+
+def save_live():
+    with open(LIVE_FILE, "w") as f:
+        json.dump(LIVE["trades"], f)
+
+def live_loop(hist):
+    try:
+        with open(LIVE_FILE) as f:
+            LIVE["trades"] = json.load(f)
+    except Exception:
+        LIVE["trades"] = []
+    engines, last = {}, {}
+    for sym in SYMBOLS:                              # warm up on the last ~5 days, no recording
+        e = Engine(sym, record=False)
+        days = sorted({et_date(b[0]) for b in hist[sym]})[-5:]
+        for b in hist[sym]:
+            if et_date(b[0]) in days:
+                e.process(b)
+        e.record = True
+        e.trades = []
+        engines[sym] = e
+        last[sym] = hist[sym][-1][0] if hist[sym] else time.time() - 86400
+    LIVE["engines"] = engines
+    STATUS["live"] = "running"
+    while True:
+        now = time.time()
+        for sym, e in engines.items():
+            try:
+                bars = fetch_bars(sym, datetime.fromtimestamp(last[sym] + 60, timezone.utc),
+                                  datetime.fromtimestamp(now, timezone.utc), "iex")
+                for b in bars:
+                    if b[0] > last[sym] and b[0] + 60 <= now:
+                        with lock:
+                            e.process(b)
+                        last[sym] = b[0]
+                e.last_price = bars[-1][4] if bars else getattr(e, "last_price", None)
+                STATUS["error"] = None
+            except Exception as ex:
+                STATUS["error"] = f"{sym}: {ex}"
+        time.sleep(20)
+
+def main_job():
+    while True:
+        try:
+            hist = run_backtest()
+            break
+        except Exception as ex:
+            STATUS["backtest"] = f"error: {ex} (retrying in 5 min)"
+            time.sleep(300)
+    threading.Thread(target=live_loop, args=(hist,), daemon=True).start()
+    while True:                                       # refresh the backtest once a day
+        time.sleep(86400)
+        try:
+            run_backtest()
+        except Exception as ex:
+            STATUS["backtest"] = f"refresh error: {ex}"
+
+
+def snapshot():
+    with lock:
+        trades = list(LIVE["trades"])
+        eng = {s: {"state": e.state_text, "price": getattr(e, "last_price", None), "fut": e.fut[0],
+                   "pdh": e.pdh, "pdl": e.pdl, "fvgs": len([g for g in e.fvg15 if not g["dead"] and not g["used"]])}
+               for s, e in LIVE["engines"].items()}
+        by = {}
+        for t in trades:
+            by.setdefault(t["date"], []).append(t["pnl"])
+        acct = lucid_run(sorted(by.items())) if trades else None
+        today = datetime.now(ET).date().isoformat()
+        return {"now": time.time(), "status": STATUS, "plan": PLAN, "risk": RISK_DOLLARS, "rr": RR,
+                "window": f"{ENTRY_START}-{ENTRY_END} ET", "symbols": SYMBOLS, "engines": eng,
+                "live": {"trades": trades[-30:][::-1], "stats": trade_stats(trades), "acct": acct,
+                         "today": sum(by.get(today, []))},
+                "bt": BT}
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        if self.path.startswith("/api/state"):
+            body, ctype = json.dumps(snapshot()).encode(), "application/json"
+        else:
+            body, ctype = PAGE.encode(), "text/html; charset=utf-8"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+PAGE = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SMC Scalper</title>
+<style>
+:root{--bg:#07090d;--panel:#0d1117;--line:#1c2430;--ink:#d7e2ee;--mute:#6f7f93;--up:#22c55e;--dn:#ef4444;--acc:#5eead4;--warn:#facc15}
+*{box-sizing:border-box;min-width:0}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 ui-monospace,Consolas,monospace}
+.wrap{max-width:1100px;margin:auto;padding:12px 14px}
+.p{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:12px}
+h3{margin:0 0 8px;font-size:12px;color:var(--acc);font-weight:600;letter-spacing:.04em}
+.big{font-size:34px;font-weight:700;line-height:1.1;white-space:nowrap}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}.stats div{background:#0a0e14;border-radius:6px;padding:8px}
+.stats b{font-size:19px;display:block;white-space:nowrap}.stats small{color:var(--mute);font-size:11px}
+.bar{height:10px;background:#1c2430;border-radius:5px;overflow:hidden;margin:6px 0}.bar i{display:block;height:100%}
+.tw{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:12px}td{padding:4px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}td:first-child{text-align:left}
+.up{color:var(--up)}.dn{color:var(--dn)}.mute{color:var(--mute)}.warn{color:var(--warn)}
+.eng{border-left:3px solid var(--acc);padding:6px 10px;margin:6px 0;background:#0a0e14;border-radius:6px}
+canvas{width:100%;display:block}details summary{cursor:pointer;color:var(--acc)}
+</style></head><body><div class="wrap">
+<div class="p"><h3>SMC SCALPER · <span id="pl"></span> · PAPER</h3><div id="st" class="mute"></div><div id="er" class="warn"></div></div>
+<div class="p"><h3>RIGHT NOW</h3><div id="en"></div></div>
+<div class="p"><h3>LUCID 50K · PAPER ACCOUNT (LIVE TRADES)</h3><div id="ac"></div></div>
+<div class="p"><h3>LIVE PAPER TRADES</h3><div class="tw"><table id="lt"></table></div></div>
+<div class="p"><h3>BACKTEST · <span id="bp"></span></h3><div id="bs"></div>
+<canvas id="eq" height="220"></canvas><div class="tw"><table id="bpt"></table></div>
+<h3 style="margin-top:12px">LATEST BACKTEST TRADES</h3><div class="tw"><table id="br"></table></div></div>
+<div class="p"><details><summary>Exact rules the bot uses</summary><div class="mute" style="margin-top:8px;line-height:1.6">
+1. Point of interest: price sweeps the previous day's high or low (15m FVG taps are off by default; SETUPS=all turns them on). Arms a setup for 60 min.<br>
+2. Change of character: after the tap, a 1m candle closes beyond the last 1m swing point that formed before the sweep extreme.<br>
+3. 1m fair value gap from that move, in the discount half (≤50%), closest to the 61.8% level.<br>
+4. Limit entry at the gap's midpoint. Stop just past the sweep extreme. Target 2R.<br>
+5. Stop moves to break-even when a 1m candle closes beyond the move's high/low (break of structure).<br>
+NY morning only, max 3 trades per symbol per day, stops after 2 losses, flat by 3:55 PM ET. QQQ = MNQ, GLD = MGC stand-ins; dollar results are estimates.
+</div></details></div>
+</div>
+<script>
+{
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const usd=v=>v==null?'–':(v<0?'-':'')+'$'+Math.abs(v).toLocaleString(undefined,{maximumFractionDigits:0});
+const pct=v=>v==null?'–':(v*100).toFixed(1)+'%';
+const cls=v=>v==null?'':v>=0?'up':'dn';
+const tm=t=>new Date(t*1000).toLocaleString('en-US',{timeZone:'America/New_York',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
+const box=a=>'<div class="stats">'+a.map(x=>`<div><b class="${x[2]||''}">${x[0]}</b><small>${x[1]}</small></div>`).join('')+'</div>';
+const rows=(tr)=>'<tr class="mute"><td>exit (ET)</td><td>ETF</td><td>side</td><td>entry</td><td>exit</td><td>why</td><td>R</td><td>size (micros)</td><td>$</td></tr>'+
+ tr.map(t=>`<tr><td>${tm(t.t_exit)}</td><td>${esc(t.sym)}</td><td class="${t.side==='LONG'?'up':'dn'}">${t.side}</td><td>${t.entry}</td><td>${t.exit}</td><td>${esc(t.why)}</td><td class="${cls(t.R)}">${t.R>0?'+':''}${t.R.toFixed(2)}</td><td>${t.micros} ${esc(t.fut)}</td><td class="${cls(t.pnl)}">${usd(t.pnl)}</td></tr>`).join('');
+let S=null;
+function eq(){const c=$('eq'),r=devicePixelRatio||1,W=c.clientWidth,Hh=220;c.width=W*r;c.height=Hh*r;const x=c.getContext('2d');x.setTransform(r,0,0,r,0,0);x.clearRect(0,0,W,Hh);
+ const cv=S&&S.bt&&S.bt.all&&S.bt.all.curve;if(!cv||cv.length<2){x.fillStyle='#6f7f93';x.font='12px ui-monospace';x.fillText('Equity curve appears when the backtest finishes',8,24);return}
+ const mn=Math.min(...cv,0),mx=Math.max(...cv,0),Y=v=>12+(Hh-24)*(1-(v-mn)/((mx-mn)||1)),X=i=>40+(W-48)*i/(cv.length-1);
+ x.strokeStyle='#1c2430';x.beginPath();x.moveTo(40,Y(0));x.lineTo(W-8,Y(0));x.stroke();x.fillStyle='#6f7f93';x.font='11px ui-monospace';x.fillText('$0',4,Y(0)+4);x.fillText(usd(mx),4,Y(mx)+10);if(mn<0)x.fillText(usd(mn),4,Y(mn));
+ x.strokeStyle=cv[cv.length-1]>=0?'#22c55e':'#ef4444';x.lineWidth=2;x.beginPath();cv.forEach((v,i)=>i?x.lineTo(X(i),Y(v)):x.moveTo(X(i),Y(v)));x.stroke()}
+function render(){const s=S,P=s.plan;
+ $('pl').textContent=`${P.name} · $${s.risk} risk/trade · ${s.rr}R target · ${s.window}`;
+ $('st').textContent=`Backtest: ${s.status.backtest} · Live: ${s.status.live}`;$('er').textContent=s.status.error||'';
+ $('en').innerHTML=Object.entries(s.engines).map(([k,e])=>`<div class="eng"><b>${esc(k)} → ${esc(e.fut)}</b> <span class="mute">${e.price!=null?'$'+e.price:''}</span><br>${esc(e.state)}</div>`).join('')||'<span class="mute">Starts after the backtest finishes.</span>';
+ const L=s.live,a=L.acct;
+ if(a){const prog=Math.max(0,Math.min(1,a.bal/P.target)),room=a.bal-(a.floor??-P.mll);
+  $('ac').innerHTML=`<div class="big ${cls(a.bal)}">${usd(a.bal)}</div><div class="mute">profit vs $${P.target.toLocaleString()} target · result: <b>${a.result.toUpperCase()}</b> after ${a.days} trading day(s)</div>
+  <div class="bar"><i style="width:${prog*100}%;background:var(--up)"></i></div>`+
+  box([[usd(room),'room above max-loss floor',room<P.mll*.3?'dn':''],[usd(L.today),"today's P&L",cls(L.today)],[P.dll?usd(P.dll):'none','daily loss limit'],[L.stats.n,'live trades'],[pct(L.stats.win_rate),'win rate'],[L.stats.n?L.stats.avg_R.toFixed(2)+'R':'–','avg per trade',cls(L.stats.avg_R)]]);}
+ else $('ac').innerHTML='<span class="mute">No live paper trades yet. Setups only form in the NY morning window.</span>';
+ $('lt').innerHTML=L.trades.length?rows(L.trades):'<tr><td class="mute">None yet</td></tr>';
+ const B=s.bt;
+ if(B&&B.all){const A=B.all,Lu=B.lucid;$('bp').textContent=`${B.from} → ${B.to} · ${B.days} trading days`;
+  $('bs').innerHTML=box([[A.n,'trades'],[pct(A.win_rate),'win rate'],[pct(A.be_rate),'break-even exits'],[A.n?A.avg_R.toFixed(3)+'R':'–','avg per trade',cls(A.avg_R)],[A.pf?A.pf.toFixed(2):'–','profit factor',A.pf>=1?'up':'dn'],[usd(A.pnl),'total $ (est.)',cls(A.pnl)],[usd(A.max_dd),'worst drawdown',A.max_dd>=P.mll?'dn':''],[A.per_month?A.per_month.toFixed(1):'–','trades / month'],
+   [pct(Lu.pass_rate),`passed ${P.name} (no time limit)`,Lu.pass_rate>=.5?'up':'dn'],[pct(Lu.fail_rate),'blew the account','dn'],[Lu.median_days??'–','median days to pass']]);
+  $('bpt').innerHTML='<tr class="mute"><td>market</td><td>trades</td><td>win %</td><td>avg R</td><td>PF</td><td>total $</td><td>max DD</td><td>pass %</td></tr>'+Object.entries(B.per).map(([k,v])=>{const a=v.stats;return a.n?`<tr><td>${esc(k)}</td><td>${a.n}</td><td>${pct(a.win_rate)}</td><td class="${cls(a.avg_R)}">${a.avg_R.toFixed(3)}</td><td>${a.pf?a.pf.toFixed(2):'–'}</td><td class="${cls(a.pnl)}">${usd(a.pnl)}</td><td>${usd(a.max_dd)}</td><td>${pct(v.lucid.pass_rate)}</td></tr>`:`<tr><td>${esc(k)}</td><td>0</td></tr>`}).join('');
+  $('br').innerHTML=rows(B.recent||[]);}
+ else $('bs').innerHTML=`<span class="mute">${esc(s.status.backtest)}</span>`;
+ eq()}
+async function poll(){try{S=await (await fetch('/api/state',{cache:'no-store'})).json();render()}catch(e){$('er').textContent='Bot not reachable. Is the service running?'}}
+poll();setInterval(poll,10000);addEventListener('resize',eq);
+}
+</script></body></html>"""
+
+
+if __name__ == "__main__":
+    if not ALPACA_KEY or not ALPACA_SECRET:
+        raise SystemExit("Set ALPACA_KEY and ALPACA_SECRET (free at alpaca.markets).")
+    threading.Thread(target=main_job, daemon=True).start()
+    print(f"SMC scalper on {', '.join(SYMBOLS)} | {PLAN['name']} | dashboard http://localhost:{PORT}")
+    ThreadingHTTPServer((HOST, PORT), H).serve_forever()
