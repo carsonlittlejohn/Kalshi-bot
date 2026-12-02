@@ -48,11 +48,12 @@ PORT           = env("PORT", 8788)
 SYMBOLS        = [s.strip().upper() for s in env("SYMBOLS", "QQQ,GLD,USO").split(",") if s.strip()]
 LUCID_PLAN     = env("LUCID_PLAN", "pro")
 RISK_DOLLARS   = env("RISK_DOLLARS", 350.0)
-STRATS         = [s.strip() for s in env("STRATS", "sweep_pd,tjr,silver_bul,ifvg,orb5,orb15,vwap_pb,sci_trend,gap_go,ema_cross,rsi2_mr,bb_mr,last30,noise_mom").split(",") if s.strip()]
+STRATS         = [s.strip() for s in env("STRATS", "sweep_pd,tjr,silver_bul,ifvg,orb5,orb15,vwap_pb,sci_trend,gap_go,ema_cross,rsi2_mr,bb_mr,last30,noise_mom,tjr_rules").split(",") if s.strip()]
 SWEEP_RR       = env("SWEEP_RR", 2.0)          # sweep_pd target in R
 SWEEP_BE       = env("SWEEP_BE", 1)            # sweep_pd: 1 = move stop to break-even after break of structure
 ORB5_RR        = env("ORB5_RR", 10.0)          # orb5 target in R (else exits at day end)
 BB_K           = env("BB_K", 2.0)              # bb_mr band width in standard deviations
+TIME_STOP      = env("TIME_STOP", 0)           # minutes; close a trade that has not hit stop/target by then (0 = off)
 SCALE_OUT      = env("SCALE_OUT", 0)           # 1 = take half off at +1R and move the stop to break-even
 GAP_MIN        = env("GAP_MIN", 0.15)          # gap_go: minimum opening gap, % of previous close
 GAP_RR         = env("GAP_RR", 2.5)            # gap_go: target in R
@@ -169,6 +170,7 @@ class Ctx:
     def H(self, i, s): return self.h[i] if s > 0 else -self.l[i]
     def L(self, i, s): return self.l[i] if s > 0 else -self.h[i]
     def C(self, i, s): return self.c[i] * s
+    def O(self, i, s): return self.o[i] * s
     def VW(self, i, s): return self.vwap[i] * s
 
     def process(self, bar):
@@ -293,6 +295,7 @@ class Trader:
     def new_day(self):
         self.pending = None
         self.n_today = self.loss_today = 0
+        self.r_today = 0.0
         self.last_exit = -99
         self.st.reset()
 
@@ -305,6 +308,7 @@ class Trader:
         cx = self.ctx
         if self.pos:
             p, s = self.pos, self.pos["s"]
+            p["mfe"] = max(p.get("mfe", 0.0), (cx.H(n, s) - p["entry"]) / p["risk"])
             if cx.L(n, s) <= p["stop"]:
                 self.close(p["stop"], "break-even" if (p["be_done"] or p["half"]) else "stop", cx.t[n])
             elif cx.H(n, s) >= p["target"]:
@@ -314,6 +318,10 @@ class Trader:
                     p["half"], p["stop"] = True, max(p["stop"], p["entry"])
                 if p["be"] is not None and not p["be_done"] and cx.C(n, s) > p["be"]:
                     p["be_done"], p["stop"] = True, max(p["stop"], p["entry"])
+                if TIME_STOP and cx.t[n] - p["t_fill"] >= TIME_STOP * 60:
+                    self.close(cx.C(n, s), "time stop", cx.t[n])
+                elif getattr(self.st, "scratch", None) and cx.t[n] - p["t_fill"] >= self.st.scratch[0] * 60 and p["mfe"] < self.st.scratch[1]:
+                    self.close(cx.C(n, s), "scratch (chop)", cx.t[n])
             if self.pos and m >= FLAT_AT:
                 self.close(cx.C(n, s), "flat 3:55 PM", cx.t[n])
         elif self.pending:
@@ -326,6 +334,8 @@ class Trader:
         if self.pos or self.pending or m >= FLAT_AT:
             return
         if self.n_today >= self.st.max_trades or self.loss_today >= 2:
+            return
+        if getattr(self.st, "day_r_stop", None) is not None and self.r_today <= self.st.day_r_stop:
             return
         if not any(hm(a) <= m < hm(b) for a, b in self.st.windows):
             return
@@ -386,6 +396,7 @@ class Trader:
             pnl -= p["micros"] * cx.fut[3] * SLIP_TICKS
         if pnl < 0:
             self.loss_today += 1
+        self.r_today += r
         tr = {"strat": self.st.name, "sym": cx.sym, "fut": cx.fut[0], "side": "LONG" if s > 0 else "SHORT",
               "src": p.get("src", ""), "t_fill": p["t_fill"], "t_exit": t, "date": et_date(t),
               "entry": round(p["entry"] * s, 3), "stop0": round((p["entry"] - p["risk"]) * s, 3),
@@ -756,8 +767,69 @@ class NoiseMom(Strategy):
         return None
 
 
+class TJRRules(Strategy):
+    """TJR's published rules: 9:33-11:00 ET; sweep of premarket or previous-day high/low that closes back
+    inside; break of structure within 5 minutes; enter the first retrace to the displacement origin (FVG edge
+    or last opposite candle); stop past the wick; break-even after structure confirms; scratch after 15 min
+    without +0.5R; daily stop at -1.5R; trade with the 20-day trend; stand down if premarket swept both sides."""
+    name, windows, max_trades, rr = "tjr_rules", [("09:33", "11:00")], 2, 2.0
+    scratch, day_r_stop = (15, 0.5), -1.5
+
+    def reset(self):
+        super().reset()
+        self.taken = set()
+        self.skip = None
+
+    def describe(self):
+        return "stand-down day (premarket swept both sides)" if self.skip else super().describe()
+
+    def signal(self, cx, n, m):
+        if self.skip is None:
+            self.skip = bool(cx.pdh and cx.pdl and cx.pmh and cx.pml and cx.pmh > cx.pdh and cx.pml < cx.pdl)
+        if self.skip or len(cx.closes) < 10:
+            return None
+        avg = sum(cx.closes[-20:]) / len(cx.closes[-20:])
+        for s in (1, -1):
+            if (cx.c[n] - avg) * s <= 0:                       # higher-timeframe bias
+                continue
+            levels = [("premarket", cx.pml if s > 0 else (-cx.pmh if cx.pmh else None)),
+                      ("previous-day", cx.pdl if s > 0 else (-cx.pdh if cx.pdh else None))]
+            for nm, lvl in levels:
+                if lvl is not None and (nm, s) not in self.taken and cx.L(n, s) < lvl:
+                    self.taken.add((nm, s))
+                    self.arm(cx, n, s, f"TJR {nm} {'low' if s > 0 else 'high'} sweep", minutes=30)
+                    self.armed[s]["lvl"] = lvl
+            p = self.armed[s]
+            if not p:
+                continue
+            if cx.L(n, s) < p["lo"]:
+                p["lo"], p["lo_i"] = cx.L(n, s), n
+                continue
+            if n - p["lo_i"] > 5:                                # no fast break of structure
+                self.armed[s] = None
+                continue
+            if cx.C(n, s) <= p["lvl"]:                           # must close back inside the level
+                continue
+            r = self.choch(cx, n, s)
+            if not r:
+                continue
+            lo, lo_i, hi, src = r
+            gaps = cx.fvgs_up(s, lo_i + 2, n)
+            if gaps:
+                entry = gaps[-1][2]                              # FVG edge
+            else:
+                downs = [j for j in range(lo_i, n + 1) if cx.C(j, s) < cx.O(j, s)]
+                if not downs:
+                    continue
+                entry = cx.H(downs[-1], s)                       # last opposite candle = displacement origin
+            if entry >= cx.C(n, s):
+                continue
+            return {"s": s, "entry": entry, "stop": lo - self.buf(cx, n), "be": hi, "src": src, "wait": 15}
+        return None
+
+
 STRATEGIES = {k.name: k for k in (SweepPD, TJR, SilverBullet, IFVG, ORB5, ORB15, VWAPPullback, SciTrend, GapGo,
-                                  EMACross, RSI2, BBRevert, Last30, NoiseMom)}
+                                  EMACross, RSI2, BBRevert, Last30, NoiseMom, TJRRules)}
 ABOUT = {
     "sweep_pd": "Previous-day high/low sweep → 1m change of character → FVG midpoint in discount. 2R. 9:30–11:30.",
     "tjr": "TJR: premarket or previous-day high/low sweep → break of structure → entry at the FVG edge. 2R. 9:30–11:30.",
@@ -771,6 +843,7 @@ ABOUT = {
     "bb_mr": "Bollinger mean reversion: 5-min close outside the 20/2 band, target the middle band.",
     "last30": "Intraday momentum (Gao, Han, Li & Zhou 2018): the first 30 minutes set the direction for 3:30–3:55 PM.",
     "noise_mom": "Noise-area momentum (Zarattini, Aziz & Barbon 2024): every 30 min, trade a break of the usual daily move range. 3R.",
+    "tjr_rules": "TJR's published rules: premarket/previous-day sweep that closes back inside, break of structure within 5 min, enter the displacement origin, scratch after 15 min of chop, -1.5R daily stop, trade with the 20-day trend, stand down if premarket swept both sides. 2R.",
     "gap_go": "Modeled on Collective2's ares MNQ system: trade only in the opening gap's direction, enter on a break of the 5-min range above/below VWAP. Up to 2 tries. 2.5R.",
     "sci_trend": "Trend + correction (approximation of Trades By Sci's course): 5m uptrend, pullback sweeps a 1m low, 1m break of structure. 2R.",
 }

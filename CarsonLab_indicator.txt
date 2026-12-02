@@ -1,0 +1,258 @@
+//@version=5
+// Carson Lab — Sweep + ORB + TJR
+// Built from the strategy lab: previous-day sweep (sweep_pd), 5-min opening range (orb5),
+// TJR rules (fast break of structure, reclaim, stand-down day, trend filter), key levels and
+// a position-size calculator for prop accounts. Best on a 1-minute chart of MNQ/MES/MGC/MCL.
+// Signals are study aids, not guarantees.
+indicator("Carson Lab: Sweep + ORB + TJR", overlay = true, max_bars_back = 500, max_lines_count = 300, max_labels_count = 300)
+
+// ---------------- inputs ----------------
+tz        = "America/New_York"
+grpS      = "Sessions (New York time)"
+rthSess   = input.session("0930-1600", "Regular session", group = grpS)
+preSess   = input.session("1800-0930", "Overnight / premarket", group = grpS)
+winSess   = input.session("0930-1130", "Trade window", group = grpS)
+
+grpL      = "Levels"
+showPD    = input.bool(true,  "Previous-day high / low", group = grpL)
+showPM    = input.bool(true,  "Overnight high / low",    group = grpL)
+showOR    = input.bool(true,  "5-min opening range",     group = grpL)
+showVW    = input.bool(true,  "VWAP",                    group = grpL)
+
+grpT      = "Signals"
+useSweep  = input.bool(true,  "sweep_pd (previous-day sweep -> shift -> FVG)", group = grpT)
+useOrb    = input.bool(true,  "orb5 (5-min opening range direction)",          group = grpT)
+tjrMode   = input.bool(false, "TJR mode: shift within 5 bars + close back past the level", group = grpT)
+useBias   = input.bool(false, "TJR trend filter (trade with 20-day average)", group = grpT)
+standDown = input.bool(true,  "TJR: no sweep trades if overnight swept BOTH sides", group = grpT)
+rr        = input.float(2.0, "Target (R)", minval = 0.5, step = 0.5, group = grpT)
+
+grpR      = "Position size"
+riskUsd   = input.float(250, "Risk per trade ($)", minval = 1, group = grpR)
+ptValue   = input.float(2.0, "$ per point per contract (MNQ 2 · MES 5 · MGC 10 · MCL 100)", minval = 0.01, group = grpR)
+maxCts    = input.int(40, "Max contracts (Lucid 50K = 40 micros)", minval = 1, group = grpR)
+
+// ---------------- sessions ----------------
+inRTH  = not na(time(timeframe.period, rthSess, tz))
+inPre  = not na(time(timeframe.period, preSess, tz))
+inWin  = not na(time(timeframe.period, winSess, tz))
+inOR   = not na(time(timeframe.period, "0930-0935", tz))
+newRTH = inRTH and not inRTH[1]
+newPre = inPre and not inPre[1]
+
+// ---------------- daily levels ----------------
+var float dHi = na
+var float dLo = na
+var float pdh = na
+var float pdl = na
+var float pmHi = na
+var float pmLo = na
+var float pmHiDay = na
+var float pmLoDay = na
+var float orHi = na
+var float orLo = na
+var float orOpen = na
+
+if newPre
+    pmHi := high
+    pmLo := low
+else if inPre
+    pmHi := math.max(nz(pmHi, high), high)
+    pmLo := math.min(nz(pmLo, low), low)
+
+if newRTH
+    pdh := dHi
+    pdl := dLo
+    dHi := high
+    dLo := low
+    pmHiDay := pmHi
+    pmLoDay := pmLo
+    orHi := high
+    orLo := low
+    orOpen := open
+else if inRTH
+    dHi := math.max(dHi, high)
+    dLo := math.min(dLo, low)
+    if inOR
+        orHi := math.max(orHi, high)
+        orLo := math.min(orLo, low)
+
+plot(showPD and inRTH ? pdh : na, "Prev-day high", color.new(color.red, 0),    2, plot.style_linebr)
+plot(showPD and inRTH ? pdl : na, "Prev-day low",  color.new(color.green, 0),  2, plot.style_linebr)
+plot(showPM and inRTH ? pmHiDay : na, "Overnight high", color.new(color.orange, 30), 1, plot.style_linebr)
+plot(showPM and inRTH ? pmLoDay : na, "Overnight low",  color.new(color.teal, 30),   1, plot.style_linebr)
+plot(showOR and inRTH and not inOR ? orHi : na, "Opening range high", color.new(color.purple, 40), 1, plot.style_linebr)
+plot(showOR and inRTH and not inOR ? orLo : na, "Opening range low",  color.new(color.purple, 40), 1, plot.style_linebr)
+plot(showVW ? ta.vwap(hlc3) : na, "VWAP", color.new(color.yellow, 20), 1)
+
+// ---------------- trend filter + stand-down ----------------
+sma20 = request.security(syminfo.tickerid, "D", ta.sma(close, 20)[1], lookahead = barmerge.lookahead_on)
+longBiasOK  = not useBias or close > sma20
+shortBiasOK = not useBias or close < sma20
+var bool skipDay = false
+if newRTH
+    skipDay := standDown and not na(pdh) and not na(pdl) and nz(pmHiDay) > pdh and nz(pmLoDay, 1e10) < pdl
+
+// ---------------- swing points (2 bars each side) ----------------
+ph = ta.pivothigh(high, 2, 2)
+pl = ta.pivotlow(low, 2, 2)
+var phV = array.new_float()
+var phB = array.new_int()
+var plV = array.new_float()
+var plB = array.new_int()
+if not na(ph)
+    array.push(phV, ph)
+    array.push(phB, bar_index - 2)
+    if array.size(phV) > 60
+        array.shift(phV)
+        array.shift(phB)
+if not na(pl)
+    array.push(plV, pl)
+    array.push(plB, bar_index - 2)
+    if array.size(plV) > 60
+        array.shift(plV)
+        array.shift(plB)
+
+// last swing (from the arrays) formed before bar `before` and not earlier than `earliest`
+f_ref(vals, bars, before, earliest) =>
+    float ref = na
+    int sz = array.size(bars)
+    if sz > 0
+        for i = sz - 1 to 0
+            int b = array.get(bars, i)
+            if b < before
+                if b >= earliest
+                    ref := array.get(vals, i)
+                break
+    ref
+
+f_size(entry, stop) =>
+    float pts = math.abs(entry - stop)
+    pts > 0 ? math.min(maxCts, math.floor(riskUsd / (pts * ptValue))) : 0
+
+f_draw(isLong, entry, stop, target, title) =>
+    color c = isLong ? color.green : color.red
+    line.new(bar_index, entry,  bar_index + 30, entry,  color = c, width = 2)
+    line.new(bar_index, stop,   bar_index + 30, stop,   color = color.red, style = line.style_dashed)
+    line.new(bar_index, target, bar_index + 30, target, color = color.lime, style = line.style_dashed)
+    string txt = title + "\nEntry " + str.tostring(entry, format.mintick) + "\nStop " + str.tostring(stop, format.mintick) + "\nTarget " + str.tostring(target, format.mintick) + "\nSize " + str.tostring(f_size(entry, stop)) + " contracts"
+    label.new(bar_index, isLong ? low : high, txt, color = c, textcolor = color.white, style = isLong ? label.style_label_up : label.style_label_down, size = size.small)
+
+// ---------------- sweep_pd: LONG ----------------
+var bool doneL = false
+var bool armL = false
+var float loL = na
+var int loLbar = na
+var int armLbar = na
+var bool doneS = false
+var bool armS = false
+var float hiS = na
+var int hiSbar = na
+var int armSbar = na
+if newRTH
+    doneL := false
+    armL := false
+    doneS := false
+    armS := false
+
+sigLong = false
+sigShort = false
+
+if useSweep and inWin and not skipDay and not doneL and not na(pdl) and low < pdl
+    doneL := true
+    armL := true
+    loL := low
+    loLbar := bar_index
+    armLbar := bar_index
+else if armL
+    if not inWin or bar_index - armLbar > 60
+        armL := false
+    else if low < loL
+        loL := low
+        loLbar := bar_index
+    else if tjrMode and bar_index - loLbar > 5
+        armL := false
+    else
+        float ref = f_ref(phV, phB, loLbar, armLbar - 30)
+        if not na(ref) and close > ref and (not tjrMode or close > pdl)
+            armL := false
+            int back = bar_index - loLbar
+            float hiMove = high
+            for k = 0 to back
+                hiMove := math.max(hiMove, high[k])
+            float best = na
+            float bestD = 1e10
+            if back >= 2
+                for k = 0 to back - 2
+                    if low[k] > high[k + 2]
+                        float ce = (low[k] + high[k + 2]) / 2
+                        if ce <= loL + 0.5 * (hiMove - loL)
+                            float d = math.abs(ce - (loL + 0.382 * (hiMove - loL)))
+                            if d < bestD
+                                bestD := d
+                                best := ce
+            if not na(best) and longBiasOK
+                float stop = loL - syminfo.mintick * 2
+                float target = best + rr * (best - stop)
+                f_draw(true, best, stop, target, "sweep_pd BUY LIMIT")
+                sigLong := true
+
+// ---------------- sweep_pd: SHORT (mirror) ----------------
+if useSweep and inWin and not skipDay and not doneS and not na(pdh) and high > pdh
+    doneS := true
+    armS := true
+    hiS := high
+    hiSbar := bar_index
+    armSbar := bar_index
+else if armS
+    if not inWin or bar_index - armSbar > 60
+        armS := false
+    else if high > hiS
+        hiS := high
+        hiSbar := bar_index
+    else if tjrMode and bar_index - hiSbar > 5
+        armS := false
+    else
+        float ref = f_ref(plV, plB, hiSbar, armSbar - 30)
+        if not na(ref) and close < ref and (not tjrMode or close < pdh)
+            armS := false
+            int back = bar_index - hiSbar
+            float loMove = low
+            for k = 0 to back
+                loMove := math.min(loMove, low[k])
+            float best = na
+            float bestD = 1e10
+            if back >= 2
+                for k = 0 to back - 2
+                    if high[k] < low[k + 2]
+                        float ce = (high[k] + low[k + 2]) / 2
+                        if ce >= hiS - 0.5 * (hiS - loMove)
+                            float d = math.abs(ce - (hiS - 0.382 * (hiS - loMove)))
+                            if d < bestD
+                                bestD := d
+                                best := ce
+            if not na(best) and shortBiasOK
+                float stop = hiS + syminfo.mintick * 2
+                float target = best - rr * (stop - best)
+                f_draw(false, best, stop, target, "sweep_pd SELL LIMIT")
+                sigShort := true
+
+// ---------------- orb5 ----------------
+orEnd = inRTH and not inOR and inOR[1]
+orbLong = false
+orbShort = false
+if useOrb and orEnd and not na(orOpen)
+    float c5 = close[1]
+    if c5 > orOpen
+        f_draw(true, open, orLo, open + 10 * (open - orLo), "orb5 BUY (exit 10R or 3:55 PM)")
+        orbLong := true
+    else if c5 < orOpen
+        f_draw(false, open, orHi, open - 10 * (orHi - open), "orb5 SELL (exit 10R or 3:55 PM)")
+        orbShort := true
+
+bgcolor(skipDay and inWin ? color.new(color.gray, 85) : na, title = "TJR stand-down day")
+
+alertcondition(sigLong,  "sweep_pd LONG",  "sweep_pd long setup on {{ticker}}")
+alertcondition(sigShort, "sweep_pd SHORT", "sweep_pd short setup on {{ticker}}")
+alertcondition(orbLong,  "orb5 LONG",  "orb5 long on {{ticker}}")
+alertcondition(orbShort, "orb5 SHORT", "orb5 short on {{ticker}}")
