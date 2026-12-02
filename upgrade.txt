@@ -1,0 +1,45 @@
+#!/bin/bash
+# One-time upgrade: new bot, nightly research, 2 GB swap (prevents out-of-memory), then a first research run.
+set -e
+REPO=https://raw.githubusercontent.com/carsonlittlejohn/Kalshi-bot/main
+cd /opt/kalshi
+echo ">>> Downloading the upgraded bot and research script..."
+curl -fsSL $REPO/lab_bot.txt -o smc_bot.py
+curl -fsSL $REPO/research2.txt -o research2.py
+
+if ! swapon --show | grep -q /swapfile; then
+  echo ">>> Adding 2 GB of swap memory..."
+  fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile
+  grep -q /swapfile /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+
+echo ">>> Scheduling research every weekday at 6:30 PM New York time..."
+cat > /etc/systemd/system/research.service <<'EOF'
+[Unit]
+Description=Nightly strategy research
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/kalshi
+EnvironmentFile=/opt/kalshi/smc.env
+ExecStart=/usr/bin/python3 /opt/kalshi/research2.py
+EOF
+cat > /etc/systemd/system/research.timer <<'EOF'
+[Unit]
+Description=Run strategy research after the US close
+[Timer]
+OnCalendar=Mon..Fri 18:30 America/New_York
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+systemctl enable --now research.timer >/dev/null 2>&1
+systemctl restart smc
+
+echo ">>> Running the first research now (5-10 minutes)..."
+set -a; . ./smc.env; set +a
+python3 research2.py
+echo ""
+echo "=========================================================="
+echo " UPGRADE DONE. Bot: $(systemctl is-active smc). Next research: $(systemctl list-timers research.timer --no-legend | awk '{print $1, $2, $3}')"
+echo "=========================================================="

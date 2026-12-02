@@ -53,6 +53,7 @@ SWEEP_RR       = env("SWEEP_RR", 2.0)          # sweep_pd target in R
 SWEEP_BE       = env("SWEEP_BE", 1)            # sweep_pd: 1 = move stop to break-even after break of structure
 ORB5_RR        = env("ORB5_RR", 10.0)          # orb5 target in R (else exits at day end)
 BB_K           = env("BB_K", 2.0)              # bb_mr band width in standard deviations
+SCALE_OUT      = env("SCALE_OUT", 0)           # 1 = take half off at +1R and move the stop to break-even
 GAP_MIN        = env("GAP_MIN", 0.15)          # gap_go: minimum opening gap, % of previous close
 GAP_RR         = env("GAP_RR", 2.5)            # gap_go: target in R
 GAP_STOP       = env("GAP_STOP", "swing")      # gap_go: "or" = other side of 5-min range, "swing" = low of last 10 bars
@@ -153,7 +154,7 @@ class Ctx:
         self.last_price = None
         self.c5h, self.bb, self.rsi2, self._ru, self._rd = [], None, None, None, None
         self.ema, self.ema_prev = {9: None, 21: None, 50: None}, {9: None, 21: None, 50: None}
-        self.ranges, self.moves_hist, self.new5, self.feat = [], [], False, {}
+        self.ranges, self.moves_hist, self.new5, self.feat, self.closes = [], [], False, {}, []
         self.reset_day()
 
     def reset_day(self):
@@ -181,6 +182,7 @@ class Ctx:
                 if self.c:
                     self.prev = list(zip(self.t, self.o, self.h, self.l, self.c))
                     self.ranges = (self.ranges + [(max(self.h) - min(self.l)) / self.c[-1] * 100])[-30:]
+                    self.closes = (self.closes + [self.c[-1]])[-30:]
                     o0 = self.o[0]
                     self.moves_hist = (self.moves_hist + [[abs(x / o0 - 1) for x in self.c]])[-14:]
             self.day = d
@@ -254,7 +256,7 @@ class Ctx:
             rr = self.ranges[-1] / avg if avg else None
         self.feat = {"gap": "down big" if gap <= -0.5 else "down" if gap <= -0.15 else "up big" if gap >= 0.5 else "up" if gap >= 0.15 else "flat",
                      "vol": "unknown" if rr is None else "quiet" if rr < 0.8 else "busy" if rr > 1.25 else "normal",
-                     "dow": datetime.fromtimestamp(t, ET).strftime("%a"), "gap_pct": gap}
+                     "dow": datetime.fromtimestamp(t, ET).strftime("%a"), "gap_pct": gap, "rr_num": rr if rr else 1.0}
 
     # ---- helpers used by strategies (mirrored values) ----
     def swings_hi(self, s):
@@ -304,11 +306,14 @@ class Trader:
         if self.pos:
             p, s = self.pos, self.pos["s"]
             if cx.L(n, s) <= p["stop"]:
-                self.close(p["stop"], "break-even" if p["be_done"] else "stop", cx.t[n])
+                self.close(p["stop"], "break-even" if (p["be_done"] or p["half"]) else "stop", cx.t[n])
             elif cx.H(n, s) >= p["target"]:
                 self.close(p["target"], "target", cx.t[n])
-            elif p["be"] is not None and not p["be_done"] and cx.C(n, s) > p["be"]:
-                p["be_done"], p["stop"] = True, p["entry"]
+            else:
+                if p["scale"] and not p["half"] and p["target"] > p["entry"] + p["risk"] and cx.H(n, s) >= p["entry"] + p["risk"]:
+                    p["half"], p["stop"] = True, max(p["stop"], p["entry"])
+                if p["be"] is not None and not p["be_done"] and cx.C(n, s) > p["be"]:
+                    p["be_done"], p["stop"] = True, max(p["stop"], p["entry"])
             if self.pos and m >= FLAT_AT:
                 self.close(cx.C(n, s), "flat 3:55 PM", cx.t[n])
         elif self.pending:
@@ -348,10 +353,24 @@ class Trader:
             return
         self.n_today += 1
         g = cx.feat.get("gap_pct", 0.0)
-        f = {k: v for k, v in cx.feat.items() if k != "gap_pct"}
+        f = {k: v for k, v in cx.feat.items() if k not in ("gap_pct", "rr_num")}
+        s_, price = q["s"], abs(cx.c[n])
+        hi_d = max(cx.H(i, s_) for i in range(n + 1))
+        lo_d = min(cx.L(i, s_) for i in range(n + 1))
+        rng = hi_d - lo_d
+        cl = cx.closes[-20:]
+        f["x"] = [round(v, 5) for v in (
+            q["risk"] / price * 100,                                   # stop size %
+            (q["entry"] - cx.VW(n, s_)) / price * 100,                 # distance from VWAP (trade direction)
+            (q["entry"] - lo_d) / rng if rng else 0.5,                 # where in the day's range
+            g * s_,                                                    # gap in trade direction
+            cx.feat.get("rr_num", 1.0),                                # yesterday's range vs normal
+            n / 390,                                                   # time of day
+            (price / (sum(cl) / len(cl)) - 1) * 100 * s_ if cl else 0.0,  # 20-day trend in trade direction
+            rng / price * 100)]                                        # today's range so far %
         f.update(sym=cx.sym, hour=datetime.fromtimestamp(cx.t[n], ET).strftime("%H:00"),
                  with_gap="flat gap" if abs(g) < 0.15 else ("with gap" if (g > 0) == (q["s"] > 0) else "against gap"))
-        self.pos = dict(q, micros=micros, t_fill=cx.t[n], be_done=False, f=f)
+        self.pos = dict(q, micros=micros, t_fill=cx.t[n], be_done=False, f=f, scale=bool(SCALE_OUT), half=False)
         if not market and cx.L(n, q["s"]) <= q["stop"]:
             self.close(q["stop"], "stop", cx.t[n])
 
@@ -360,6 +379,8 @@ class Trader:
         self.pos = None
         s = p["s"]
         r = (px_m - p["entry"]) / p["risk"]
+        if p.get("half"):
+            r = 0.5 + 0.5 * r                                          # half was banked at +1R
         pnl = r * p["micros"] * p["risk"] * cx.fut[1] * cx.fut[2] - p["micros"] * COST_PER_MICRO
         if why == "stop":
             pnl -= p["micros"] * cx.fut[3] * SLIP_TICKS
@@ -840,6 +861,74 @@ def adaptive_pick(trades, min_n=20, lookback=150):
             out.append(t)
     return sorted(out, key=lambda t: t["t_exit"])
 
+# ---------- AI trade filter (walk-forward logistic regression, no libraries) ----------
+def _solve(A, b):
+    n = len(b)
+    M = [row[:] + [b[i]] for i, row in enumerate(A)]
+    for c in range(n):
+        piv = max(range(c, n), key=lambda r: abs(M[r][c]))
+        M[c], M[piv] = M[piv], M[c]
+        if abs(M[c][c]) < 1e-12:
+            continue
+        for r in range(n):
+            if r != c:
+                f = M[r][c] / M[c][c]
+                for k in range(c, n + 1):
+                    M[r][k] -= f * M[c][k]
+    return [M[i][n] / M[i][i] if abs(M[i][i]) > 1e-12 else 0.0 for i in range(n)]
+
+def fit_logit(X, y, l2=2.0):
+    d = len(X[0])
+    mu = [sum(r[j] for r in X) / len(X) for j in range(d)]
+    sd = [max(1e-9, (sum((r[j] - mu[j]) ** 2 for r in X) / len(X)) ** 0.5) for j in range(d)]
+    Z = [[1.0] + [(r[j] - mu[j]) / sd[j] for j in range(d)] for r in X]
+    w = [0.0] * (d + 1)
+    for _ in range(8):
+        g = [0.0] * (d + 1)
+        Hm = [[0.0] * (d + 1) for _ in range(d + 1)]
+        for z, t in zip(Z, y):
+            u = sum(a * b for a, b in zip(w, z))
+            p = 1 / (1 + math.exp(-max(-30, min(30, u))))
+            for a in range(d + 1):
+                g[a] += (t - p) * z[a]
+                pz = p * (1 - p) * z[a]
+                for b in range(a, d + 1):
+                    Hm[a][b] += pz * z[b]
+        for a in range(d + 1):
+            for b in range(a):
+                Hm[a][b] = Hm[b][a]
+            if a:
+                g[a] -= l2 * w[a]
+                Hm[a][a] += l2
+        step = _solve(Hm, g)
+        w = [a + b for a, b in zip(w, step)]
+    return mu, sd, w
+
+def predict(model, x):
+    mu, sd, w = model
+    u = w[0] + sum(wj * (xj - m_) / s_ for wj, xj, m_, s_ in zip(w[1:], x, mu, sd))
+    return 1 / (1 + math.exp(-max(-30, min(30, u))))
+
+def meta_pick(trades, min_train=60, retrain=25):
+    """Before each trade, train only on trades that already closed; skip the trade if the model's
+    win probability is below the average win rate it was trained on."""
+    order = sorted(trades, key=lambda t: t["t_fill"])
+    exits = sorted(trades, key=lambda t: t["t_exit"])
+    X, Y, j, model, fitted_at, base, out = [], [], 0, None, 0, 0.0, []
+    for t in order:
+        while j < len(exits) and exits[j]["t_exit"] <= t["t_fill"]:
+            e = exits[j]
+            j += 1
+            if e.get("f", {}).get("x"):
+                X.append(e["f"]["x"])
+                Y.append(1.0 if e["pnl"] > 0 else 0.0)
+        x = t.get("f", {}).get("x")
+        if len(X) >= min_train and (model is None or len(X) - fitted_at >= retrain):
+            model, fitted_at, base = fit_logit(X[-600:], Y[-600:]), len(X), sum(Y[-600:]) / len(Y[-600:])
+        if model is None or not x or predict(model, x) >= base:
+            out.append(t)
+    return sorted(out, key=lambda t: t["t_exit"])
+
 def conditions(trades, min_n=30):
     rows = []
     for d in DIMS:
@@ -963,7 +1052,7 @@ def snapshot():
         for sym, cx in LIVE["ctx"].items():
             for tr in cx.traders:
                 d = tr.describe()
-                if d not in ("watching", "trades once at 9:35 AM ET"):
+                if d.startswith(("IN TRADE", "waiting to")) or "armed" in d:
                     now_rows.append({"sym": sym, "strat": tr.st.name, "state": d})
         prices = {s: (round(cx.last_price, 2) if cx.last_price else None) for s, cx in LIVE["ctx"].items()}
         live = []
@@ -976,7 +1065,12 @@ def snapshot():
             lf = [t for t in ts if id(t) in ids]
             live.append({"strat": k, "stats": trade_stats(ts), "acct": lucid_run(sorted(by.items())) if ts else None,
                          "filtered": brief(lf)})
-        return {"status": STATUS, "plan": PLAN, "risk": RISK_DOLLARS, "symbols": SYMBOLS, "prices": prices,
+        try:
+            with open(os.path.join(DATA, "research.json")) as f:
+                research = json.load(f)
+        except Exception:
+            research = None
+        return {"research": research, "status": STATUS, "plan": PLAN, "risk": RISK_DOLLARS, "symbols": SYMBOLS, "prices": prices,
                 "now": now_rows, "live": live, "recent": trades[-25:][::-1], "bt": BT}
 
 
@@ -1018,6 +1112,7 @@ canvas{width:100%;display:block;height:46px;margin-top:6px}
 <div class="p"><h3>BACKTEST LEADERBOARD · <span id="bp"></span></h3>
 <div class="mute" style="font-size:11px">"Learned filter" re-scores each strategy as if it had only traded where its own <i>earlier</i> results were positive (market, hour, gap, volatility, weekday). It never peeks ahead. "Works best/worst" are hints from the full history and need live confirmation. Sorted by average R per trade. <span class="tag g">BOTH HALVES +</span> means profitable in both the first and second half of history. That's the bar for a strategy to be worth paper trading.</div>
 <div id="bd"></div></div>
+<div class="p"><h3>NIGHTLY RESEARCH · BEST SETUP FOR LUCID</h3><div id="rs" class="mute">Runs every weekday at 6:30 PM ET. No results yet.</div><div class="tw"><table id="rt"></table></div></div>
 <div class="p"><h3>LIVE PAPER RESULTS BY STRATEGY</h3><div class="tw"><table id="lv"></table></div></div>
 <div class="p"><h3>LATEST LIVE PAPER TRADES</h3><div class="tw"><table id="lt"></table></div></div>
 </div>
@@ -1057,7 +1152,10 @@ function render(){const s=S,P=s.plan;
  $('lv').innerHTML='<tr class="mute"><td>strategy</td><td>trades</td><td>win</td><td>avg</td><td>$</td><td>filtered</td><td>Lucid paper</td></tr>'+s.live.map(r=>{const a=r.stats,A=r.acct;
   return `<tr><td>${esc(r.strat)}</td><td>${a.n}</td><td>${a.n?pct(a.win_rate):'–'}</td><td class="${cls(a.avg_R)}">${a.n?rr(a.avg_R):'–'}</td><td class="${cls(a.pnl)}">${a.n?usd(a.pnl):'–'}</td><td class="${cls(r.filtered.avg_R)}">${r.filtered.n?rr(r.filtered.avg_R)+' ('+r.filtered.n+')':'–'}</td><td>${A?esc(A.result)+' '+usd(A.bal):'–'}</td></tr>`}).join('');
  $('lt').innerHTML=s.recent.length?'<tr class="mute"><td>exit (ET)</td><td>strategy</td><td>ETF</td><td>side</td><td>entry</td><td>exit</td><td>R</td><td>$</td></tr>'+s.recent.map(t=>`<tr><td>${tm(t.t_exit)}</td><td>${esc(t.strat)}</td><td>${esc(t.sym)}</td><td class="${t.side==='LONG'?'up':'dn'}">${t.side}</td><td>${t.entry}</td><td>${t.exit}</td><td class="${cls(t.R)}">${rr(t.R)}</td><td class="${cls(t.pnl)}">${usd(t.pnl)}</td></tr>`).join(''):'<tr><td class="mute">No live paper trades yet</td></tr>';}
-async function poll(){try{S=await (await fetch('/api/state',{cache:'no-store'})).json();render()}catch(e){$('er').textContent='Bot not reachable. Is the service running?'}}
+function research(r){if(!r)return;const c=r.chosen;
+ $('rs').innerHTML=`Last run ${esc(r.ran)} · chosen on ${esc(r.dev)}, checked on the locked exam ${esc(r.lock)}.<br><b class="up">Best: ${esc(c.name)} · ${esc(c.sizing)}</b> → full-history pass ${pct(c.full_pass)} / blow ${pct(c.full_blow)}, win rate ${pct(c.win)}, exam ${rr(c.lock_net)} per trade`;
+ $('rt').innerHTML=r.rows.slice(0,8).map((x,k)=>`<tr${k===0?' style="background:#0f2a1a"':''}><td style="white-space:normal">${k+1}. ${esc(x.name)} · <span class="mute">${esc(x.sizing)}</span><br><span class="mute">win</span> ${pct(x.win)} · <span class="mute">exam</span> <span class="${cls(x.lock_net)}">${rr(x.lock_net)}</span> · <span class="mute">pass</span> ${pct(x.full_pass)} · <span class="mute">blow</span> ${pct(x.full_blow)}</td></tr>`).join('')}
+async function poll(){try{S=await (await fetch('/api/state',{cache:'no-store'})).json();render();research(S.research)}catch(e){$('er').textContent='Bot not reachable. Is the service running?'}}
 poll();setInterval(poll,15000);
 }
 </script></body></html>"""

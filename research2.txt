@@ -1,0 +1,112 @@
+# Nightly research: find the setup with the best Lucid pass rate and lowest blow rate, honestly.
+#  - Chooses ONLY on the first 70% of history; the last 30% is a locked exam.
+#  - Everything is after fees. The AI filter only learns from trades that already closed.
+import json, time
+from datetime import datetime
+import smc_bot as m
+
+RISK = 350.0
+S = ["QQQ", "GLD", "USO"]
+m.RISK_DOLLARS, m.STRATS = RISK, ["sweep_pd", "orb5"]
+t0 = time.time()
+days, runs = set(), {0: [], 1: []}
+for s in S:
+    try:
+        B = m.load_history(s)                       # pulls the newest data first
+    except Exception as ex:
+        print(f"{s}: could not refresh ({ex}); using saved data", flush=True)
+        B = json.load(open(f"data/bars2_{s}.json"))
+    days |= {m.et_date(b[0]) for b in B if m.et_min(b[0]) >= m.RTH_A}
+    for sc in (0, 1):
+        m.SCALE_OUT = sc
+        cx = m.Ctx(s, record=False)
+        for b in B:
+            cx.process(b)
+        for tr in cx.traders:
+            runs[sc] += tr.trades
+    del B
+    print(f"{s} done", flush=True)
+m.SCALE_OUT = 0
+days = sorted(days)
+cut = days[int(len(days) * 0.7)]
+dev, lock = [d for d in days if d < cut], [d for d in days if d >= cut]
+
+net = lambda X: sum(t["pnl"] for t in X) / RISK / len(X) if X else None
+win = lambda X: sum(1 for t in X if t["pnl"] > 0) / len(X) if X else None
+
+cands = {}
+for ename, T in (("normal exits", runs[0]), ("half off at 1R", runs[1])):
+    sw = [t for t in T if t["strat"] == "sweep_pd"]
+    oq = [t for t in T if t["strat"] == "orb5" and t["sym"] == "QQQ"]
+    for combo, parts in (("sweep_pd", [sw]), ("sweep_pd + orb5 QQQ", [sw, oq])):
+        cands[f"{combo} · {ename}"] = sum(parts, [])
+        cands[f"{combo} · {ename} · AI filter"] = sum((m.meta_pick(p) for p in parts), [])
+
+def risk_for(policy, bal, floor):
+    if policy == "fixed $350":
+        return RISK
+    r = min(350.0, max(100.0, 0.2 * (bal - floor)))
+    if policy == "smart + protect" and bal >= 1500:
+        r = min(r, 175.0)
+    return r
+
+def sim(X, day_list, policy):
+    by = {}
+    for t in X:
+        by.setdefault(t["date"], []).append(t["pnl"] / RISK)
+    P = m.PLAN
+    res, dp = {"pass": 0, "fail": 0, "open": 0}, []
+    for i in range(len(day_list)):
+        bal = eod = best = 0.0
+        floor, out = -P["mll"], "open"
+        for k, d in enumerate(day_list[i:], 1):
+            day = 0.0
+            for r in by.get(d, []):
+                if (P["dll"] and day <= -P["dll"]) or (policy != "fixed $350" and day <= -700):
+                    break
+                x = r * risk_for(policy, bal, floor)
+                day += x
+                bal += x
+                if bal <= floor:
+                    out = "fail"
+                    break
+            if out == "fail":
+                break
+            best, eod = max(best, day), max(eod, bal)
+            floor = min(eod - P["mll"], 100.0)
+            if bal >= P["target"] and (not P["consistency"] or best <= P["consistency"] * bal):
+                out = "pass"
+                dp.append(k)
+                break
+        res[out] += 1
+    done = res["pass"] + res["fail"]
+    dp.sort()
+    return (res["pass"] / done if done else None, res["fail"] / done if done else None, res["open"], dp[len(dp) // 2] if dp else None)
+
+rows = []
+for name, X in cands.items():
+    X = sorted(X, key=lambda t: t["t_exit"])
+    dv, lk = [t for t in X if t["date"] < cut], [t for t in X if t["date"] >= cut]
+    for pol in ("fixed $350", "smart", "smart + protect"):
+        dpass, dblow, _, _ = sim(dv, dev, pol)
+        fpass, fblow, _, fdays = sim(X, days, pol)
+        lpass, lblow, lopen, _ = sim(lk, lock, pol)
+        rows.append({"name": name, "sizing": pol, "n": len(X), "win": win(X), "dev_net": net(dv), "lock_net": net(lk),
+                     "dev_pass": dpass, "dev_blow": dblow, "full_pass": fpass, "full_blow": fblow, "days": fdays,
+                     "lock_pass": lpass, "lock_blow": lblow, "lock_open": lopen})
+
+score = lambda r: (r["dev_pass"] - r["dev_blow"]) if r["dev_pass"] is not None else -9
+rows.sort(key=score, reverse=True)
+chosen = rows[0]
+pc = lambda v: "  –" if v is None else f"{v * 100:3.0f}%"
+rv = lambda v: "  –  " if v is None else f"{v:+.2f}"
+print(f"\nDev {dev[0]}..{dev[-1]} | LOCKED exam {lock[0]}..{lock[-1]}\n")
+print("setup | sizing | win | dev R | exam R | dev pass/blow | FULL pass/blow")
+for r in rows:
+    print(f"{r['name']} | {r['sizing']} | {pc(r['win'])} | {rv(r['dev_net'])} | {rv(r['lock_net'])} | {pc(r['dev_pass'])}/{pc(r['dev_blow'])} | {pc(r['full_pass'])}/{pc(r['full_blow'])}", flush=True)
+print(f"\nCHOSEN (on dev only): {chosen['name']} · {chosen['sizing']}")
+print(f"  win rate {pc(chosen['win'])} | locked exam {rv(chosen['lock_net'])}R per trade | full history pass {pc(chosen['full_pass'])} blow {pc(chosen['full_blow'])} | median days {chosen['days']}")
+with open("data/research.json", "w") as f:
+    json.dump({"ran": datetime.now().strftime("%Y-%m-%d %H:%M"), "dev": f"{dev[0]} to {dev[-1]}", "lock": f"{lock[0]} to {lock[-1]}",
+               "rows": rows, "chosen": chosen}, f)
+print(f"\nSaved to the dashboard. Took {time.time() - t0:.0f}s.")
