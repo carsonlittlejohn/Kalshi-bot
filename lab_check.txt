@@ -1,0 +1,63 @@
+# Futures lab check: how are the live paper trades doing, and are they matching the backtest?
+# Reads the lab bot's own live trade log. Changes nothing.
+import json, os, datetime as dt
+from urllib.request import urlopen
+D = "/opt/kalshi/data" if os.path.exists("/opt/kalshi/data") else "data"
+T = json.load(open(f"{D}/lab_live_trades.json"))
+try:
+    st = json.load(urlopen("http://localhost:8788/api/state", timeout=20))
+    BT = {b["strat"]: b["stats"] for b in (st.get("bt") or {}).get("board", [])}
+except Exception:
+    BT = {}
+print(f"live paper trades recorded: {len(T)}")
+if not T:
+    raise SystemExit
+days = sorted({t["date"] for t in T})
+print(f"trading days with trades: {len(days)}  ({days[0]} to {days[-1]})")
+print("days:", ", ".join(d[5:] for d in days[-15:]))
+
+def line(label, X, bt=None):
+    if not X:
+        return
+    n = len(X); w = sum(t["pnl"] > 0 for t in X)
+    r = sum(t["R"] for t in X) / n; usd = sum(t["pnl"] for t in X)
+    s = f"  {label:16} n={n:3} win={w/n*100:3.0f}%  avg={r:+.2f}R  P&L=${usd:+8.0f}"
+    if bt is not None:
+        s += f"  | backtest avg={bt:+.2f}R"
+        if n >= 20:
+            s += "  ON TRACK" if r >= bt - 0.15 else "  BELOW BACKTEST"
+        else:
+            s += "  (too few to judge)"
+    print(s)
+
+print("\n===== by strategy (best first)")
+strats = sorted({t["strat"] for t in T}, key=lambda k: -sum(t["R"] for t in T if t["strat"] == k) / max(1, sum(t["strat"] == k for t in T)))
+for k in strats:
+    line(k, [t for t in T if t["strat"] == k], (BT.get(k) or {}).get("avg_R"))
+
+KEY = ["sweep_pd", "orb5", "tjr_rules"]
+for k in KEY:
+    X = [t for t in T if t["strat"] == k]
+    if not X:
+        continue
+    print(f"\n===== {k} detail")
+    for s in sorted({t['sym'] for t in X}):
+        line(s, [t for t in X if t["sym"] == s])
+    for sd in ("LONG", "SHORT"):
+        line(sd, [t for t in X if t["side"] == sd])
+    if k == "sweep_pd":
+        line("with 20d trend", [t for t in X if t.get("trend", 0) == 0 or (t["trend"] > 0) == (t["side"] == "LONG")])
+        line("against trend", [t for t in X if t.get("trend", 0) != 0 and (t["trend"] > 0) != (t["side"] == "LONG")])
+    whys = {}
+    for t in X:
+        whys.setdefault(t["why"].split(" ")[0], []).append(t)
+    for wy, L in sorted(whys.items(), key=lambda x: -len(x[1])):
+        line("exit: " + wy, L)
+
+print("\n===== all strategies by time of day (ET, entry)")
+def hr(t):
+    return dt.datetime.fromtimestamp(t["t_fill"], dt.timezone(dt.timedelta(hours=-5))).hour
+for a, b in [(9, 10), (10, 11), (11, 12), (12, 14), (14, 16)]:
+    line(f"{a:02d}-{b:02d}h", [t for t in T if a <= hr(t) < b])
+print("\nR = profit in units of the risk taken (+1R = made what was risked). Judge a strategy only after 20+ live trades.")
+print("ON TRACK = live average is within 0.15R of its backtest. Small live samples swing a lot.")
