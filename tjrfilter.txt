@@ -1,0 +1,71 @@
+# Test: sweep_pd with TJR's rules used as filters. Honest: rules are fixed in advance, nothing is tuned.
+import json, os, sys
+sys.path.insert(0, "/opt/kalshi"); sys.path.insert(0, ".")
+import smc_bot as m
+ALL = [s for s in ["QQQ","SPY","IWM","DIA","GLD","SLV","USO"] if os.path.exists(f"data/bars2_{s}.json")]
+CORE = [s for s in ["QQQ","GLD","USO"] if s in ALL]
+RISK = 250.0; m.RISK_DOLLARS = RISK; m.STRATS = ["sweep_pd"]
+days, T, info = set(), [], {}
+for s in ALL:
+    B = json.load(open(f"data/bars2_{s}.json"))
+    dd = {}
+    for b in B:
+        mn = m.et_min(b[0]); d = m.et_date(b[0]); dd.setdefault(d, {"pm": [], "rth": []})
+        (dd[d]["rth"] if mn >= m.RTH_A else dd[d]["pm"]).append(b)
+    ks = sorted(k for k in dd if dd[k]["rth"]); closes = []; inf = {}
+    for i, k in enumerate(ks):
+        days.add(k)
+        if i:
+            p = dd[ks[i-1]]["rth"]; pm = dd[k]["pm"]
+            pdh, pdl = max(b[2] for b in p), min(b[3] for b in p)
+            sd = bool(pm) and max(b[2] for b in pm) > pdh and min(b[3] for b in pm) < pdl
+            tr = 0
+            if len(closes) >= 20:
+                sma = sum(closes[-20:]) / 20; tr = 1 if closes[-1] > sma else -1
+            inf[k] = {"sd": sd, "trend": tr}
+        closes.append(dd[k]["rth"][-1][4])
+    info[s] = inf
+    cx = m.Ctx(s, record=False)
+    for b in B: cx.process(b)
+    for t in cx.traders: T += t.trades
+    del B, dd; print(s, "done", flush=True)
+days = sorted(days); cut = days[int(len(days)*.7)]; mid = days[len(days)//2]
+def window(t): return 9*60+33 <= m.et_min(t["t_fill"]) < 11*60
+def standdown(t): return not info[t["sym"]].get(t["date"], {}).get("sd", False)
+def trend(t):
+    tr = info[t["sym"]].get(t["date"], {}).get("trend", 0)
+    return tr == 0 or (tr > 0) == (t["side"] == "LONG")
+def per_day(X, max_n=None, stop=None):
+    out, by = [], {}
+    for t in sorted(X, key=lambda t: t["t_fill"]): by.setdefault(t["date"], []).append(t)
+    for d, L in by.items():
+        took = []
+        for t in L:
+            if max_n and len(took) >= max_n: break
+            if stop is not None and sum(x["pnl"]/RISK for x in took if x["t_exit"] <= t["t_fill"]) <= stop: break
+            if any(x["t_exit"] > t["t_fill"] and x["sym"] == t["sym"] for x in took): continue
+            took.append(t)
+        out += took
+    return out
+net = lambda X: sum(t["pnl"] for t in X)/RISK/len(X) if X else 0
+TESTS = [("no filter", []), ("9:33-11:00 only", ["w"]), ("skip stand-down days", ["sd"]),
+         ("20-day trend side", ["tr"]), ("max 2 a day", ["m2"]), ("stop day at -1.5R", ["ds"]),
+         ("window+standdown+trend", ["w","sd","tr"]), ("ALL TJR rules", ["w","sd","tr","m2","ds"])]
+rows = []
+for mk, SYMS in (("7 mkts", ALL), ("QQQ/GLD/USO", CORE)):
+    base = [t for t in T if t["sym"] in SYMS]
+    for name, f in TESTS:
+        X = base
+        if "w" in f: X = [t for t in X if window(t)]
+        if "sd" in f: X = [t for t in X if standdown(t)]
+        if "tr" in f: X = [t for t in X if trend(t)]
+        if "m2" in f or "ds" in f: X = per_day(X, 2 if "m2" in f else None, -1.5 if "ds" in f else None)
+        X = sorted(X, key=lambda t: t["t_exit"]); L = m.lucid_stats(X, days)
+        h1 = net([t for t in X if t["date"] < mid]); h2 = net([t for t in X if t["date"] >= mid])
+        r = {"mkts": mk, "test": name, "n": len(X), "per_wk": round(len(X)/len(days)*5, 1),
+             "win": round(sum(t["pnl"] > 0 for t in X)/max(1, len(X))*100), "net": round(net(X), 3),
+             "h1": round(h1, 2), "h2": round(h2, 2), "exam": round(net([t for t in X if t["date"] >= cut]), 2),
+             "pass": round((L["pass_rate"] or 0)*100), "blow": round((L["fail_rate"] or 0)*100)}
+        rows.append(r)
+        print(f'{mk:11} {name:24} n={r["n"]:4} wk={r["per_wk"]:4} win={r["win"]:2}% net={r["net"]:+.3f}R H1={h1:+.2f} H2={h2:+.2f} exam={r["exam"]:+.2f} pass={r["pass"]}% blow={r["blow"]}%' + ("  <-- both halves +" if h1 > 0 and h2 > 0 else ""))
+json.dump(rows, open("data/tjrfilter.json", "w"), indent=1)
