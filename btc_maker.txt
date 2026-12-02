@@ -1,0 +1,174 @@
+# BTC 15-min MAKER test: same signals, but instead of paying the ask, rest a limit order at the bid
+# and wait for a seller to come to you. Uses the last 30 days of settled windows (data/backfill cache).
+#
+# Honest fill rules (when in doubt, we assume NOT filled):
+#   - The order goes in at the END of the signal minute; only LATER minutes can fill it.
+#   - "@bid": joins the line at the current bid. Counts as filled only if the ask later drops BELOW our price
+#     (someone sold through our whole price level, so we must have been filled even at the back of the line).
+#   - "@bid+1": improves the bid by 1c, so we are first in line. Filled if the ask later touches our price.
+#   - Unfilled orders are cancelled at the deadline (free). Fills pay the maker fee 0.0175*P*(1-P) (Kalshi's
+#     published maker rate; many markets charge 0, so this is the cautious choice).
+# Fills happen exactly when sellers want out, so this test also catches "you only get filled on the losers".
+import json, math, os, time, datetime as dt
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+
+SERIES = "KXBTC15M"
+BASES = ["https://api.elections.kalshi.com/trade-api/v2", "https://external-api.kalshi.com/trade-api/v2"]
+HERE = "/opt/kalshi" if os.path.exists("/opt/kalshi/data") else "."
+CACHE = os.path.join(HERE, "data", "backfill")
+markets = json.load(open(os.path.join(CACHE, "markets.json")))
+btc = {int(k): v for k, v in json.load(open(os.path.join(CACHE, "btc_1m.json"))).items()}
+tick = sorted(markets, key=lambda k: markets[k]["close"])
+
+def get(url, tries=4):
+    for i in range(tries):
+        try:
+            with urlopen(Request(url, headers={"User-Agent": "carson-backfill/1.0"}), timeout=20) as r:
+                return json.loads(r.read().decode())
+        except HTTPError as e:
+            if e.code == 429:
+                time.sleep(2 + 3 * i); continue
+            if e.code in (400, 404, 410):
+                return None
+            time.sleep(1 + i)
+        except Exception:
+            time.sleep(1 + i)
+    return None
+
+def kget(path):
+    for b in BASES:
+        d = get(b + path)
+        if d is not None:
+            return d
+    return None
+
+def cents(x):
+    if x in (None, ""):
+        return None
+    if isinstance(x, str):
+        try:
+            v = float(x)
+        except ValueError:
+            return None
+        return v * 100 if "." in x else v
+    return float(x)
+
+def ohlc(o):  # -> (low, high, close) in cents, from either field style
+    if not isinstance(o, dict):
+        return (None, None, None)
+    g = lambda k: cents(o.get(k + "_dollars", o.get(k)))
+    return (g("low"), g("high"), g("close"))
+
+# ---------- download full 1-minute bid/ask ranges (cached in candles2/) ----------
+cdir = os.path.join(CACHE, "candles2"); os.makedirs(cdir, exist_ok=True)
+need = [tk for tk in tick if not os.path.exists(os.path.join(cdir, tk + ".json"))]
+print(f"{len(tick)} windows · downloading bid/ask ranges for {len(need)} (cached ones are skipped)", flush=True)
+for i, tk in enumerate(need):
+    m = markets[tk]; q = f"start_ts={int(m['close'] - 960)}&end_ts={int(m['close'])}&period_interval=1"
+    d = kget(f"/series/{SERIES}/markets/{tk}/candlesticks?{q}")
+    if not d or not d.get("candlesticks"):
+        d = kget(f"/historical/markets/{tk}/candlesticks?{q}") or {"candlesticks": []}
+    rows = []
+    for c in d.get("candlesticks") or []:
+        t = c.get("end_period_ts")
+        if t:
+            bl, bh, bc = ohlc(c.get("yes_bid")); al, ah, ac = ohlc(c.get("yes_ask"))
+            rows.append([int(t), bl, bh, bc, al, ah, ac])
+    json.dump(rows, open(os.path.join(cdir, tk + ".json"), "w"))
+    if (i + 1) % 200 == 0:
+        print(f"  {i+1}/{len(need)}", flush=True)
+    time.sleep(0.12)
+
+def fee(c, rate):
+    p = c / 100
+    return math.ceil(round(rate * 100 * p * (1 - p) * 100, 6)) / 100   # per contract at 100 contracts
+
+def sig(lo_s, hi_s, dmin, pmin, pmax):
+    def f(c):
+        if not lo_s <= c["secs_left"] <= hi_s or abs(c["dist"]) < dmin:
+            return None
+        side = "yes" if c["dist"] > 0 else "no"
+        ask = c["ya"] if side == "yes" else 100 - c["yb"]
+        return side if pmin <= ask <= pmax else None
+    return f
+
+LATE = sig(120, 240, 0.10, 60, 88)
+VERSIONS = {  # name: (signal, mode, improve 1c?, seconds the order may wait)
+    "late_leader TAKER (live)":  (LATE, "taker", False, 0),
+    "late_leader @bid":          (LATE, "maker", False, 9999),
+    "late_leader @bid+1":        (LATE, "maker", True, 9999),
+    "late 0.08% @bid+1":         (sig(120, 240, 0.08, 60, 88), "maker", True, 9999),
+    "late 0.15% @bid+1":         (sig(120, 240, 0.15, 60, 88), "maker", True, 9999),
+    "late 3-5min @bid+1":        (sig(180, 300, 0.10, 60, 88), "maker", True, 9999),
+    "late 5-7min @bid+1":        (sig(300, 420, 0.12, 60, 88), "maker", True, 9999),
+    "late 2-6min 50-92c @bid+1": (sig(120, 360, 0.08, 50, 92), "maker", True, 9999),
+    "momentum_55 TAKER (live)":  (sig(720, 840, 0.03, 55, 70), "taker", False, 0),
+    "momentum @bid+1 5min":      (sig(720, 840, 0.03, 50, 70), "maker", True, 300),
+}
+res = {k: {"signals": 0, "fills": []} for k in VERSIONS}
+used = 0
+for tk in tick:
+    f = os.path.join(cdir, tk + ".json")
+    if not os.path.exists(f):
+        continue
+    rows = sorted(json.load(open(f)))
+    if not rows:
+        continue
+    used += 1
+    m = markets[tk]
+    yb = ya = None
+    q = []  # (t_end, bid_low, bid_high, bid_close, ask_low, ask_high, ask_close) with quotes carried forward
+    for t, bl, bh, bc, al, ah, ac in rows:
+        yb = bc if bc is not None else yb; ya = ac if ac is not None else ya
+        q.append((t, bl if bl is not None else yb, bh if bh is not None else yb, yb, al if al is not None else ya, ah if ah is not None else ya, ya))
+    for k, (fn, mode, imp, wait) in VERSIONS.items():
+        for i, (t, bl, bh, bc, al, ah, ac) in enumerate(q):
+            secs = m["close"] - t; p = btc.get(t - 60)
+            if p is None or bc is None or ac is None or secs <= 30:
+                continue
+            side = fn({"secs_left": secs, "dist": (p - m["target"]) / m["target"] * 100, "ya": ac, "yb": bc})
+            if not side:
+                continue
+            res[k]["signals"] += 1
+            if mode == "taker":
+                price = ac if side == "yes" else 100 - bc
+                price = round(price)
+                if 1 <= price <= 99:
+                    win = m["result"] == side
+                    res[k]["fills"].append({"close": m["close"], "pc": (100 if win else 0) - price - fee(price, 0.07), "win": win})
+                break
+            # maker: our side's bid / ask in cents (NO bid = 100 - YES ask, NO ask = 100 - YES bid)
+            bid = bc if side == "yes" else 100 - ac
+            ask = ac if side == "yes" else 100 - bc
+            L = bid + 1 if imp and bid + 1 < ask else bid
+            filled = False
+            for (t2, bl2, bh2, bc2, al2, ah2, ac2) in q[i + 1:]:
+                if m["close"] - t2 < 20 or t2 - t > wait:
+                    break
+                our_ask_low = al2 if side == "yes" else 100 - bh2
+                if our_ask_low is not None and (our_ask_low <= L if L > bid else our_ask_low < L):
+                    filled = True; break
+            if filled and 1 <= L <= 99:
+                win = m["result"] == side
+                res[k]["fills"].append({"close": m["close"], "pc": (100 if win else 0) - L - fee(L, 0.0175), "win": win})
+            break
+
+closes = sorted(m["close"] for m in markets.values())
+th = [closes[len(closes) // 3], closes[2 * len(closes) // 3]]
+day = lambda x: dt.datetime.fromtimestamp(x).strftime("%b %d")
+print(f"\n{used} windows · {day(closes[0])} to {day(closes[-1])} · thirds split at {day(th[0])} and {day(th[1])}\n")
+print(f"{'version':27} {'signals':>7} {'filled':>6} {'win':>4} {'c/fill':>7} {'1st':>6} {'2nd':>6} {'3rd':>6}")
+avg = lambda L: sum(x["pc"] for x in L) / len(L) if L else None
+fmt = lambda v: f"{v:+5.1f}c" if v is not None else "    —"
+for k, r in res.items():
+    F = r["fills"]
+    if not F:
+        print(f"{k:27} {r['signals']:7} {0:6}"); continue
+    parts = [[x for x in F if x["close"] < th[0]], [x for x in F if th[0] <= x["close"] < th[1]], [x for x in F if x["close"] >= th[1]]]
+    ok = all(p and avg(p) > 0 for p in parts) and len(F) >= 100
+    print(f"{k:27} {r['signals']:7} {len(F):6} {sum(x['win'] for x in F)/len(F)*100:3.0f}% {fmt(avg(F)):>7} "
+          + " ".join(f"{fmt(avg(p)):>6}" for p in parts) + ("  <- + in all 3" if ok else ""))
+print("\nc/fill = average profit per filled contract after fees (= $ per trade at 100 contracts).")
+print("filled/signals = how often the limit order actually got filled. Unfilled orders cost nothing.")
+print("A version is worth a live paper test only if it's + in all three thirds with 100+ fills.")
