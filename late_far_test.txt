@@ -1,0 +1,75 @@
+# Deep test of late_far (buy the leader with 2-4 min left when BTC is 0.15%+ from target, pay 60-88c).
+# Uses the backfill cache (run btc_backfill.py with more days first to get more history).
+#  1. Month by month: does it make money in each month on its own?
+#  2. Neighbours: does 0.13% / 0.17% / 0.20% look similar? (a real edge is smooth; a lucky one is a spike)
+#  3. 10,000 "re-runs": reshuffle its real trades into new random 100-trade stretches to see the range
+#     of outcomes you could live through: chance of being up, typical result, bad-luck result.
+import json, math, os, random, datetime as dt
+HERE = "/opt/kalshi" if os.path.exists("/opt/kalshi/data") else "."
+C = os.path.join(HERE, "data", "backfill")
+markets = json.load(open(os.path.join(C, "markets.json")))
+btc = {int(k): v for k, v in json.load(open(os.path.join(C, "btc_1m.json"))).items()}
+
+def fee_c(c, n=100):
+    p = c / 100
+    return math.ceil(round(0.07 * n * p * (1 - p) * 100, 6)) / n
+
+def run(dmin, lo_s=120, hi_s=240, pmin=60, pmax=88):
+    out = []
+    for tk, m in markets.items():
+        f = os.path.join(C, "candles", tk + ".json")
+        if not os.path.exists(f):
+            continue
+        yb = ya = None
+        for t, b, a in sorted(json.load(open(f))):
+            yb = b if b is not None else yb; ya = a if a is not None else ya
+            p = btc.get(t - 60); secs = m["close"] - t
+            if p is None or ya is None or yb is None or not lo_s <= secs <= hi_s:
+                continue
+            d = (p - m["target"]) / m["target"] * 100
+            if abs(d) < dmin:
+                continue
+            side = "yes" if d > 0 else "no"
+            ask = round(ya if side == "yes" else 100 - yb)
+            if pmin <= ask <= pmax:
+                win = m["result"] == side
+                out.append({"close": m["close"], "pc": (100 if win else 0) - ask - fee_c(ask), "win": win, "price": ask})
+                break
+    return sorted(out, key=lambda x: x["close"])
+
+avg = lambda L: sum(x["pc"] for x in L) / len(L) if L else float("nan")
+mon = lambda x: dt.datetime.fromtimestamp(x["close"]).strftime("%Y-%m")
+T = run(0.15)
+if not T:
+    print("No late_far trades in the cache yet. Run: python3 btc_backfill.py 120"); raise SystemExit
+first, last = dt.datetime.fromtimestamp(T[0]["close"]), dt.datetime.fromtimestamp(T[-1]["close"])
+print(f"late_far: {len(T)} trades from {first:%b %d %Y} to {last:%b %d %Y} · win {sum(x['win'] for x in T)/len(T)*100:.0f}% · "
+      f"avg price {sum(x['price'] for x in T)/len(T):.0f}c · {avg(T):+.1f}c per contract (= ${avg(T):+.2f} per 100-contract trade)")
+
+print("\n1) MONTH BY MONTH")
+for mth in sorted({mon(x) for x in T}):
+    L = [x for x in T if mon(x) == mth]
+    print(f"  {mth}  trades={len(L):4}  win={sum(x['win'] for x in L)/len(L)*100:3.0f}%  {avg(L):+6.1f}c/contract  total ${sum(x['pc'] for x in L):+8.0f} at 100 contracts")
+
+print("\n2) NEIGHBOURS (same rule, different distance)")
+for d in (0.10, 0.12, 0.13, 0.15, 0.17, 0.20, 0.25):
+    L = T if d == 0.15 else run(d)
+    print(f"  {d:.2f}%+ away  trades={len(L):5}  win={(sum(x['win'] for x in L)/len(L)*100 if L else 0):3.0f}%  {avg(L):+6.1f}c/contract" + ("   <- late_far" if d == 0.15 else ""))
+
+print("\n3) 10,000 RE-RUNS of 100 trades each (drawn from late_far's real trades)")
+random.seed(7)
+res = sorted(sum(random.choice(T)["pc"] for _ in range(100)) for _ in range(10000))
+pct = lambda q: res[int(q * (len(res) - 1))]
+up = sum(r > 0 for r in res) / len(res)
+print(f"  chance a 100-trade stretch ends UP: {up*100:.0f}%")
+print(f"  typical (median) 100 trades at 100 contracts: ${pct(0.5):+.0f}")
+print(f"  bad luck (1 in 20): ${pct(0.05):+.0f}     good luck (1 in 20): ${pct(0.95):+.0f}")
+worst, run_ = 0, 0
+for x in T:
+    run_ = run_ + 1 if not x["win"] else 0; worst = max(worst, run_)
+peak = eq = dd = 0
+for x in T:
+    eq += x["pc"]; peak = max(peak, eq); dd = min(dd, eq - peak)
+print(f"  in the real history: longest losing streak {worst} · deepest drop ${dd:+.0f} at 100 contracts")
+print("\nRead it this way: a real edge is + in most months, smooth across neighbours, and UP in most re-runs.")
+print("Re-runs only reshuffle the trades we have, so they can't fix a small sample: more months of history matter most.")
