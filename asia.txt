@@ -1,0 +1,99 @@
+# Asian-session test: all 14 strategies on Bitcoin during Tokyo hours.
+# The Tokyo open (9:00 AM Japan = 00:00 UTC) takes the place of the New York open, so every rule keeps
+# the same timing: opening ranges, windows, "previous day" = previous Tokyo session, flat 6.5 h later.
+# Real 1-minute data from Alpaca (crypto history is free). Run:  cd /opt/kalshi && python3 asia.py
+import json, os, time
+from datetime import datetime, timedelta, timezone
+from urllib.request import Request, urlopen
+from urllib.parse import urlencode
+import smc_bot as m
+
+SYMS = {"BTC/USD": ("MBT", 1.0, 0.1, 0.50)}   # CME Micro Bitcoin (0.1 BTC). Micro Ether is too small to size at Lucid's 40-micro cap.
+DAYS_BACK = 730
+m.FUT.update(SYMS)
+m.MAX_STOP_PCT = 1.5          # crypto moves more than stocks; allow wider stops
+m.RISK_DOLLARS = 250.0
+m.STRATS = list(m.STRATEGIES)
+t0 = time.time()
+
+def fetch(sym, start, end):
+    out, token = [], None
+    while True:
+        q = {"symbols": sym, "timeframe": "1Min", "start": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "end": end.strftime("%Y-%m-%dT%H:%M:%SZ"), "limit": 10000, "sort": "asc"}
+        if token:
+            q["page_token"] = token
+        req = Request("https://data.alpaca.markets/v1beta3/crypto/us/bars?" + urlencode(q),
+                      headers={"Accept": "application/json", "User-Agent": "asia-test/1.0"})
+        with urlopen(req, timeout=30) as r:
+            d = json.loads(r.read().decode())
+        for b in (d.get("bars") or {}).get(sym, []):
+            out.append([datetime.fromisoformat(b["t"].replace("Z", "+00:00")).timestamp(), b["o"], b["h"], b["l"], b["c"], b.get("v", 0)])
+        token = d.get("next_page_token")
+        if not token:
+            return out
+        time.sleep(0.3)
+
+def load(sym):
+    path = os.path.join(m.DATA, "crypto_" + sym.replace("/", "") + ".json")
+    bars = []
+    try:
+        with open(path) as f:
+            bars = json.load(f)
+    except Exception:
+        pass
+    end = datetime.now(timezone.utc) - timedelta(minutes=5)
+    start = datetime.fromtimestamp(bars[-1][0] + 60, timezone.utc) if bars else end - timedelta(days=DAYS_BACK)
+    print(f"{sym}: downloading {'new bars' if bars else str(DAYS_BACK) + ' days (a few minutes)'}...", flush=True)
+    bars += [b for b in fetch(sym, start, end) if not bars or b[0] > bars[-1][0]]
+    with open(path, "w") as f:
+        json.dump(bars, f)
+    return bars
+
+def to_session_clock(bars):
+    """Re-time bars so the New York clock reads 9:30 at the Tokyo open (00:00 UTC). Keeps the 12 hours from
+    5.5 h before the open (the 'premarket') to the 6.5 h session end; skips weekend sessions."""
+    out = []
+    for b in bars:
+        u = datetime.fromtimestamp(b[0], timezone.utc) + timedelta(hours=9, minutes=30)
+        if u.weekday() >= 5 or not (4 * 60 <= u.hour * 60 + u.minute < 16 * 60):
+            continue
+        et = datetime(u.year, u.month, u.day, u.hour, u.minute, tzinfo=m.ET)
+        out.append([et.timestamp()] + b[1:])
+    return out
+
+by_strat, days = {k: [] for k in m.STRATS}, set()
+for sym in SYMS:
+    bars = to_session_clock(load(sym))
+    days |= {m.et_date(b[0]) for b in bars if m.et_min(b[0]) >= m.RTH_A}
+    print(f"{sym}: testing 14 strategies on {len(bars):,} bars...", flush=True)
+    cx = m.Ctx(sym, record=False)
+    for b in bars:
+        cx.process(b)
+    for tr in cx.traders:
+        by_strat[tr.st.name] += tr.trades
+    del bars, cx
+days = sorted(days)
+mid = days[len(days) // 2]
+rows = []
+for k, T in by_strat.items():
+    T.sort(key=lambda t: t["t_exit"])
+    if not T:
+        rows.append((k, 0, None, None, None, None, None, None))
+        continue
+    n = lambda X: sum(t["pnl"] for t in X) / 250.0 / len(X) if X else 0.0
+    h1, h2 = [t for t in T if t["date"] < mid], [t for t in T if t["date"] >= mid]
+    L = m.lucid_stats(T, days)
+    by = {s: n([t for t in T if t["sym"] == s]) for s in SYMS}
+    rows.append((k, len(T), sum(1 for t in T if t["pnl"] > 0) / len(T), n(T), n(h1), n(h2), L, by))
+rows.sort(key=lambda r: r[3] if r[3] is not None else -9, reverse=True)
+print(f"\nASIAN SESSION (Tokyo hours) · {days[0]} to {days[-1]} · {len(days)} sessions · after fees · $250/trade\n")
+print("strategy | trades/day | win | net R | 1st half | 2nd half | Lucid pass/blow")
+for k, nn, w, a, x1, x2, L, by in rows:
+    if not nn:
+        print(f"{k} | no trades")
+        continue
+    both = "  <- BOTH HALVES +" if x1 > 0 and x2 > 0 else ""
+    pp = lambda v: "–" if v is None else f"{v:.0%}"
+    print(f"{k} | {nn / len(days):.2f} | {w:.0%} | {a:+.3f} | {x1:+.2f} | {x2:+.2f} | {pp(L['pass_rate'])}/{pp(L['fail_rate'])}{both}", flush=True)
+print(f"\nDone in {time.time() - t0:.0f}s.")
