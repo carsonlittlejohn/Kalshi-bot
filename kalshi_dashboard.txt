@@ -95,7 +95,8 @@ def s_momentum_55(c):
     sig = s_momentum(c)
     return sig if sig and sig[1] >= 55 else None
 
-STRATEGIES = {"previous": s_previous, "momentum": s_momentum, "momentum_55": s_momentum_55, "late_leader": s_late_leader}
+# Dec 2026: "previous" (coin flip, ~break-even) and plain "momentum" (lost money at 40-55c) switched off.
+STRATEGIES = {"momentum_55": s_momentum_55, "late_leader": s_late_leader}
 
 
 # ============================ HTTP helpers ============================
