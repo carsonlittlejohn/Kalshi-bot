@@ -1,0 +1,205 @@
+# BTC 15-min BACKFILL test. Rebuilds past windows from public data and replays the strategies on them.
+#   Kalshi: every settled KXBTC15M market (target, result) + its 1-minute yes bid/ask history.
+#   Coinbase: BTC-USD 1-minute closes.
+# Then each strategy version "trades" each window: it checks once a minute (the live bot checks every
+# 5 seconds), buys at that minute's closing ask, pays the real Kalshi fee at 100 contracts.
+# Downloads are cached in data/backfill/, so running it again only fetches new windows.
+# Usage: python3 btc_backfill.py [days]     (default 30)
+import json, math, os, sys, time, datetime as dt
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+
+DAYS = int(sys.argv[1]) if len(sys.argv) > 1 else 30
+SERIES = "KXBTC15M"
+BASES = ["https://api.elections.kalshi.com/trade-api/v2", "https://external-api.kalshi.com/trade-api/v2"]
+HERE = "/opt/kalshi" if os.path.exists("/opt/kalshi/data") else "."
+CACHE = os.path.join(HERE, "data", "backfill")
+os.makedirs(CACHE, exist_ok=True)
+NOW = time.time()
+SINCE = NOW - DAYS * 86400
+
+def get(url, tries=4):
+    for i in range(tries):
+        try:
+            with urlopen(Request(url, headers={"User-Agent": "carson-backfill/1.0", "Accept": "application/json"}), timeout=20) as r:
+                return json.loads(r.read().decode())
+        except HTTPError as e:
+            if e.code == 429:
+                time.sleep(2 + 3 * i); continue
+            if e.code in (400, 404, 410):
+                return None
+            time.sleep(1 + i)
+        except Exception:
+            time.sleep(1 + i)
+    return None
+
+def kget(path):
+    for b in BASES:
+        d = get(b + path)
+        if d is not None:
+            return d
+    return None
+
+def ts(s):
+    try:
+        return dt.datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+def num(x):
+    if isinstance(x, dict):
+        for k in ("close_dollars", "close"):
+            if x.get(k) not in (None, ""):
+                return num(x[k])
+        return None
+    if isinstance(x, str):
+        try:
+            v = float(x)
+        except ValueError:
+            return None
+        return v * 100 if "." in x else v   # "0.5600" dollars -> 56 cents
+    return float(x) if isinstance(x, (int, float)) else None
+
+# ---------- 1. settled markets ----------
+mfile = os.path.join(CACHE, "markets.json")
+markets = json.load(open(mfile)) if os.path.exists(mfile) else {}
+def add_markets(path_base):
+    cur, pages = "", 0
+    while pages < 80:
+        d = kget(f"{path_base}series_ticker={SERIES}&status=settled&limit=1000" + (f"&cursor={cur}" if cur else "")) or {}
+        ms = d.get("markets") or []
+        old = 0
+        for m in ms:
+            res = (m.get("result") or "").lower()
+            close = ts(m.get("close_time"))
+            tgt = m.get("floor_strike") if m.get("floor_strike") is not None else m.get("cap_strike")
+            if res in ("yes", "no") and close and tgt is not None:
+                if close >= SINCE:
+                    markets[m["ticker"]] = {"close": close, "target": float(tgt), "result": res}
+                else:
+                    old += 1
+        cur = d.get("cursor") or ""
+        pages += 1
+        if not ms or not cur or old == len(ms):
+            break
+print("Finding settled markets...", flush=True)
+add_markets("/markets?")
+add_markets("/historical/markets?")
+json.dump(markets, open(mfile, "w"))
+tick = sorted(markets, key=lambda k: markets[k]["close"])
+print(f"  {len(tick)} settled windows in the last {DAYS} days", flush=True)
+if not tick:
+    print("No markets found. Kalshi's API may have changed; send me this output."); raise SystemExit
+
+# ---------- 2. Kalshi 1-minute bid/ask per market ----------
+cdir = os.path.join(CACHE, "candles"); os.makedirs(cdir, exist_ok=True)
+fetched = 0
+for i, tk in enumerate(tick):
+    f = os.path.join(cdir, tk + ".json")
+    if os.path.exists(f):
+        continue
+    m = markets[tk]; a, b = int(m["close"] - 960), int(m["close"])
+    q = f"start_ts={a}&end_ts={b}&period_interval=1"
+    d = kget(f"/series/{SERIES}/markets/{tk}/candlesticks?{q}")
+    if not d or not d.get("candlesticks"):
+        d = kget(f"/historical/markets/{tk}/candlesticks?{q}") or {"candlesticks": []}
+    rows = []
+    for c in d.get("candlesticks") or []:
+        t = c.get("end_period_ts"); yb, ya = num(c.get("yes_bid")), num(c.get("yes_ask"))
+        if t:
+            rows.append([int(t), yb, ya])
+    json.dump(rows, open(f, "w"))
+    fetched += 1
+    if fetched % 100 == 0:
+        print(f"  Kalshi prices: {i+1}/{len(tick)} windows", flush=True)
+    time.sleep(0.12)
+
+# ---------- 3. Coinbase BTC 1-minute closes ----------
+bfile = os.path.join(CACHE, "btc_1m.json")
+btc = {int(k): v for k, v in json.load(open(bfile)).items()} if os.path.exists(bfile) else {}
+start = int(markets[tick[0]]["close"] - 1200) // 60 * 60
+print("Fetching BTC 1-minute prices from Coinbase...", flush=True)
+t = start
+while t < int(NOW) - 60:
+    e = min(t + 300 * 60, int(NOW))
+    if not all(((t + 60 * j) in btc) for j in range(0, (e - t) // 60, 37)):
+        iso = lambda x: dt.datetime.fromtimestamp(x, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        d = get(f"https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=60&start={iso(t)}&end={iso(e)}") or []
+        for row in d:
+            btc[int(row[0])] = float(row[4])  # candle start time -> close
+        time.sleep(0.25)
+    t = e
+json.dump({str(k): v for k, v in btc.items()}, open(bfile, "w"))
+
+# ---------- 4. replay ----------
+def fee_c(cents, n=100):
+    p = cents / 100
+    return math.ceil(round(0.07 * n * p * (1 - p) * 100, 6)) / n
+
+def V(lo_s, hi_s, dmin, pmin, pmax):
+    def f(c):
+        if not lo_s <= c["secs_left"] <= hi_s or abs(c["dist"]) < dmin:
+            return None
+        side = "yes" if c["dist"] > 0 else "no"
+        ask = c["yes_ask"] if side == "yes" else c["no_ask"]
+        return (side, ask) if ask and pmin <= ask <= pmax else None
+    return f
+
+VERSIONS = {
+    "late_leader (live)": V(120, 240, 0.10, 60, 88),
+    "momentum_55 (live)": V(720, 840, 0.03, 55, 70),
+    "late: 0.08% away":   V(120, 240, 0.08, 60, 88),
+    "late: 0.15% away":   V(120, 240, 0.15, 60, 88),
+    "late: max 85c":      V(120, 240, 0.10, 60, 85),
+    "late: max 92c":      V(120, 240, 0.10, 60, 92),
+    "late: 1-3 min left": V(60, 180, 0.10, 60, 88),
+    "late: 3-5 min left": V(180, 300, 0.10, 60, 88),
+    "late: 5-7 min left": V(300, 420, 0.15, 60, 88),
+    "mom: 0.06%+ away":   V(720, 840, 0.06, 55, 70),
+    "mom: 0.10%+ away":   V(720, 840, 0.10, 55, 75),
+}
+trades = {k: [] for k in VERSIONS}
+used = 0
+for tk in tick:
+    m = markets[tk]
+    rows = json.load(open(os.path.join(cdir, tk + ".json")))
+    if not rows:
+        continue
+    used += 1
+    taken, yb, ya = set(), None, None
+    for t_end, b, a in sorted(rows):
+        yb = b if b is not None else yb      # carry the last quote forward through quiet minutes
+        ya = a if a is not None else ya
+        p = btc.get(t_end - 60)              # Coinbase candle that ends at t_end
+        secs = m["close"] - t_end
+        if p is None or ya is None or yb is None or secs <= 15:
+            continue
+        c = {"secs_left": secs, "dist": (p - m["target"]) / m["target"] * 100,
+             "yes_ask": round(ya), "no_ask": round(100 - yb)}
+        for k, fn in VERSIONS.items():
+            if k in taken:
+                continue
+            s = fn(c)
+            if s and 1 <= s[1] <= 99:
+                taken.add(k)
+                win = m["result"] == s[0]
+                trades[k].append({"close": m["close"], "win": win, "pc": (100 if win else 0) - s[1] - fee_c(s[1])})
+
+closes = sorted(m["close"] for m in markets.values())
+if not any(trades.values()):
+    print("No trades replayed. Kalshi price history may be missing; send me this output."); raise SystemExit
+thirds = [closes[len(closes) // 3], closes[2 * len(closes) // 3]]
+day = lambda x: dt.datetime.fromtimestamp(x).strftime("%b %d")
+print(f"\nReplayed {used} windows with price history · {day(closes[0])} to {day(closes[-1])} · thirds split at {day(thirds[0])} and {day(thirds[1])}\n")
+print(f"{'version':20} {'trades':>6} {'win':>4} {'c/contract':>10} {'1st 3rd':>8} {'2nd 3rd':>8} {'3rd 3rd':>8}")
+avg = lambda L: sum(x["pc"] for x in L) / len(L) if L else float("nan")
+for k, L in trades.items():
+    if not L:
+        print(f"{k:20} {0:6}"); continue
+    parts = [[x for x in L if x["close"] < thirds[0]], [x for x in L if thirds[0] <= x["close"] < thirds[1]], [x for x in L if x["close"] >= thirds[1]]]
+    ok = all(p and avg(p) > 0 for p in parts)
+    print(f"{k:20} {len(L):6} {sum(x['win'] for x in L)/len(L)*100:3.0f}% {avg(L):+9.1f}c " + " ".join((f"{avg(p):+7.1f}c" if p else "      —") for p in parts)
+          + ("  <- + in all 3" if ok else ""))
+print("\nc/contract = average profit per contract after fees (= dollars per trade at 100 contracts).")
+print("Checks once a minute with Coinbase BTC, so results are close to, not exactly, the live bot's.")
+print("Trust a version only if it is + in all three thirds with 100+ trades. We tested 11, so the top row is partly luck.")
