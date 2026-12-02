@@ -16,6 +16,7 @@ Strategies (all trade long and short; prices for QQQ->MNQ, GLD->MGC, SPY->MES):
               midpoint. 2R.
   vwap_pb     VWAP trend pullback: price holding above (below) a rising (falling) VWAP pulls back
               to it, then breaks the prior candle. 2R.
+  gap_go      Gap direction + 5-min range break (modeled on Collective2's ares system). 2.5R.
   sci_trend   Trend + correction into liquidity (approximation of Trades By Sci's course topics):
               5m uptrend, 1m pullback sweeps a recent low, 1m break of structure. 2R.
 
@@ -42,7 +43,10 @@ PORT           = env("PORT", 8788)
 SYMBOLS        = [s.strip().upper() for s in env("SYMBOLS", "QQQ,GLD,SPY").split(",") if s.strip()]
 LUCID_PLAN     = env("LUCID_PLAN", "pro")
 RISK_DOLLARS   = env("RISK_DOLLARS", 350.0)
-STRATS         = [s.strip() for s in env("STRATS", "sweep_pd,tjr,silver_bul,ifvg,orb5,orb15,vwap_pb,sci_trend").split(",") if s.strip()]
+STRATS         = [s.strip() for s in env("STRATS", "sweep_pd,tjr,silver_bul,ifvg,orb5,orb15,vwap_pb,sci_trend,gap_go").split(",") if s.strip()]
+GAP_MIN        = env("GAP_MIN", 0.15)          # gap_go: minimum opening gap, % of previous close
+GAP_RR         = env("GAP_RR", 2.5)            # gap_go: target in R
+GAP_STOP       = env("GAP_STOP", "swing")      # gap_go: "or" = other side of 5-min range, "swing" = low of last 10 bars
 MIN_STOP_PCT   = env("MIN_STOP_PCT", 0.04)
 MAX_STOP_PCT   = env("MAX_STOP_PCT", 0.80)
 BACKTEST_DAYS  = env("BACKTEST_DAYS", 730)
@@ -545,7 +549,35 @@ class SciTrend(Strategy):
         return None
 
 
-STRATEGIES = {k.name: k for k in (SweepPD, TJR, SilverBullet, IFVG, ORB5, ORB15, VWAPPullback, SciTrend)}
+class GapGo(Strategy):
+    """Modeled on the Collective2 'ares' MNQ system: trade only in the direction of the opening gap."""
+    name, windows, max_trades = "gap_go", [("09:35", "11:00")], 2
+
+    def reset(self):
+        super().reset()
+        self.rr = GAP_RR
+
+    def describe(self):
+        return "waiting for a gap-direction breakout"
+
+    def signal(self, cx, n, m):
+        if n < 6 or not cx.prev:
+            return None
+        pc = cx.prev[-1][4]
+        gap = (cx.o[0] - pc) / pc * 100
+        if abs(gap) < GAP_MIN:
+            return None
+        s = 1 if gap > 0 else -1
+        hi = max(cx.H(i, s) for i in range(5))
+        lo = min(cx.L(i, s) for i in range(5))
+        if cx.C(n, s) > hi and cx.C(n - 1, s) <= hi and cx.C(n, s) > cx.VW(n, s):
+            stop = lo if GAP_STOP == "or" else min(cx.L(i, s) for i in range(max(0, n - 10), n + 1)) - self.buf(cx, n)
+            return {"s": s, "kind": "market", "entry": cx.C(n, s), "stop": stop,
+                    "src": f"gap {'up' if s > 0 else 'down'} {abs(gap):.2f}% + 5-min range break"}
+        return None
+
+
+STRATEGIES = {k.name: k for k in (SweepPD, TJR, SilverBullet, IFVG, ORB5, ORB15, VWAPPullback, SciTrend, GapGo)}
 ABOUT = {
     "sweep_pd": "Previous-day high/low sweep → 1m change of character → FVG midpoint in discount. 2R. 9:30–11:30.",
     "tjr": "TJR: premarket or previous-day high/low sweep → break of structure → entry at the FVG edge. 2R. 9:30–11:30.",
@@ -554,6 +586,7 @@ ABOUT = {
     "orb5": "5-min opening range (Zarattini & Aziz): trade the first candle's direction at 9:35, stop at the range's other side, 10R or close at day end.",
     "orb15": "15-min opening range breakout: first 1m close outside the range, stop at the range midpoint. 2R.",
     "vwap_pb": "VWAP trend pullback: price holding above a rising VWAP pulls back to it, then breaks the prior candle. 2R. 10:00–3:00.",
+    "gap_go": "Modeled on Collective2's ares MNQ system: trade only in the opening gap's direction, enter on a break of the 5-min range above/below VWAP. Up to 2 tries. 2.5R.",
     "sci_trend": "Trend + correction (approximation of Trades By Sci's course): 5m uptrend, pullback sweeps a 1m low, 1m break of structure. 2R.",
 }
 
