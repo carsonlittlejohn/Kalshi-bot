@@ -1049,6 +1049,60 @@ def main_job():
             STATUS["backtest"] = f"refresh error: {ex}"
 
 
+# ============================ live Lucid paper accounts ============================
+ACCOUNTS = [
+    {"id": "A", "name": "Recommended: sweep_pd (Nasdaq, gold, oil) + orb5 QQQ · LucidPro · $250/trade",
+     "match": lambda t: (t["strat"] == "sweep_pd" and t["sym"] in ("QQQ", "GLD", "USO")) or (t["strat"] == "orb5" and t["sym"] == "QQQ"),
+     "sizing": "fixed", "risk": 250.0},
+    {"id": "B", "name": "Contender: sweep_pd on all 7 markets · LucidPro · smart sizing",
+     "match": lambda t: t["strat"] == "sweep_pd", "sizing": "smart", "risk": 350.0},
+]
+
+def run_account(acct, trades):
+    """Replays live paper trades through a $50K LucidPro evaluation. After a pass or a blow-up,
+    a fresh evaluation starts on the next trading day, like buying a new one."""
+    P = PLANS["pro"]
+    T = sorted((t for t in trades if acct["match"](t)), key=lambda t: t["t_exit"])
+    attempts, cur, log = [], None, []
+    def fresh(d):
+        return {"start": d, "bal": 0.0, "eod": 0.0, "floor": -P["mll"], "days": set(), "n": 0, "result": "running"}
+    by = {}
+    for t in T:
+        by.setdefault(t["date"], []).append(t)
+    for d in sorted(by):
+        if cur is None or cur["result"] != "running":
+            if cur:
+                attempts.append(cur)
+            cur = fresh(d)
+        day = 0.0
+        for t in by[d]:
+            if day <= -P["dll"] or (acct["sizing"] == "smart" and day <= -700):
+                break
+            risk = acct["risk"] if acct["sizing"] == "fixed" else min(350.0, max(100.0, 0.2 * (cur["bal"] - cur["floor"])))
+            x = t["pnl"] / RISK_DOLLARS * risk
+            day += x
+            cur["bal"] += x
+            cur["n"] += 1
+            cur["days"].add(d)
+            log.append({"t": t["t_exit"], "strat": t["strat"], "sym": t["sym"], "side": t["side"], "R": t["R"], "usd": round(x, 2), "bal": round(cur["bal"], 2)})
+            if cur["bal"] <= cur["floor"]:
+                cur["result"] = "BLOWN"
+                break
+        if cur["result"] == "running":
+            cur["eod"] = max(cur["eod"], cur["bal"])
+            cur["floor"] = min(cur["eod"] - P["mll"], 100.0)
+            if cur["bal"] >= P["target"]:
+                cur["result"] = "PASSED"
+    if cur:
+        attempts.append(cur)
+    out = [dict(a, days=len(a["days"])) for a in attempts]
+    today = datetime.now(ET).date().isoformat()
+    return {"id": acct["id"], "name": acct["name"], "current": out[-1] if out else None,
+            "passed": sum(a["result"] == "PASSED" for a in out), "blown": sum(a["result"] == "BLOWN" for a in out),
+            "today": round(sum(x["usd"] for x in log if et_date(x["t"]) == today), 2), "log": log[-8:][::-1],
+            "target": P["target"], "mll": P["mll"]}
+
+
 def snapshot():
     with lock:
         trades = list(LIVE["trades"])
@@ -1074,7 +1128,8 @@ def snapshot():
                 research = json.load(f)
         except Exception:
             research = None
-        return {"research": research, "status": STATUS, "plan": PLAN, "risk": RISK_DOLLARS, "symbols": SYMBOLS, "prices": prices,
+        accounts = [run_account(a, trades) for a in ACCOUNTS]
+        return {"accounts": accounts, "research": research, "status": STATUS, "plan": PLAN, "risk": RISK_DOLLARS, "symbols": SYMBOLS, "prices": prices,
                 "now": now_rows, "live": live, "recent": trades[-25:][::-1], "bt": BT}
 
 
@@ -1116,6 +1171,7 @@ canvas{width:100%;display:block;height:46px;margin-top:6px}
 <div class="p"><h3>BACKTEST LEADERBOARD · <span id="bp"></span></h3>
 <div class="mute" style="font-size:11px">"Learned filter" re-scores each strategy as if it had only traded where its own <i>earlier</i> results were positive (market, hour, gap, volatility, weekday). It never peeks ahead. "Works best/worst" are hints from the full history and need live confirmation. Sorted by average R per trade. <span class="tag g">BOTH HALVES +</span> means profitable in both the first and second half of history. That's the bar for a strategy to be worth paper trading.</div>
 <div id="bd"></div></div>
+<div class="p"><h3>LIVE LUCID PAPER ACCOUNTS · $50K LUCIDPRO EVALUATIONS</h3><div id="ac"></div></div>
 <div class="p"><h3>NIGHTLY RESEARCH · BEST SETUP FOR LUCID</h3><div id="rs" class="mute">Runs every weekday at 6:30 PM ET. No results yet.</div><div class="tw"><table id="rt"></table></div></div>
 <div class="p"><h3>LIVE PAPER RESULTS BY STRATEGY</h3><div class="tw"><table id="lv"></table></div></div>
 <div class="p"><h3>LATEST LIVE PAPER TRADES</h3><div class="tw"><table id="lt"></table></div></div>
@@ -1156,10 +1212,19 @@ function render(){const s=S,P=s.plan;
  $('lv').innerHTML='<tr class="mute"><td>strategy</td><td>trades</td><td>win</td><td>avg</td><td>$</td><td>filtered</td><td>Lucid paper</td></tr>'+s.live.map(r=>{const a=r.stats,A=r.acct;
   return `<tr><td>${esc(r.strat)}</td><td>${a.n}</td><td>${a.n?pct(a.win_rate):'–'}</td><td class="${cls(a.avg_R)}">${a.n?rr(a.avg_R):'–'}</td><td class="${cls(a.pnl)}">${a.n?usd(a.pnl):'–'}</td><td class="${cls(r.filtered.avg_R)}">${r.filtered.n?rr(r.filtered.avg_R)+' ('+r.filtered.n+')':'–'}</td><td>${A?esc(A.result)+' '+usd(A.bal):'–'}</td></tr>`}).join('');
  $('lt').innerHTML=s.recent.length?'<tr class="mute"><td>exit (ET)</td><td>strategy</td><td>ETF</td><td>side</td><td>entry</td><td>exit</td><td>R</td><td>$</td></tr>'+s.recent.map(t=>`<tr><td>${tm(t.t_exit)}</td><td>${esc(t.strat)}</td><td>${esc(t.sym)}</td><td class="${t.side==='LONG'?'up':'dn'}">${t.side}</td><td>${t.entry}</td><td>${t.exit}</td><td class="${cls(t.R)}">${rr(t.R)}</td><td class="${cls(t.pnl)}">${usd(t.pnl)}</td></tr>`).join(''):'<tr><td class="mute">No live paper trades yet</td></tr>';}
+function accounts(A){if(!A)return;
+ $('ac').innerHTML=A.map(a=>{const c=a.current;
+  if(!c)return `<div class="card"><b>${esc(a.id)}. ${esc(a.name)}</b><div class="mute">No live trades yet. Starts with the first matching trade.</div></div>`;
+  const room=c.bal-c.floor,prog=Math.max(0,Math.min(1,c.bal/a.target)),st=c.result;
+  return `<div class="card ${st==='PASSED'?'good':st==='BLOWN'?'bad':''}"><b>${esc(a.id)}. ${esc(a.name)}</b>
+  <div style="margin-top:6px"><span style="font-size:26px;font-weight:700" class="${cls(c.bal)}">${usd(c.bal)}</span> <span class="mute">of +$${a.target.toLocaleString()} target · ${esc(st)}</span></div>
+  <div class="bar"><i style="width:${prog*100}%;background:var(--up)"></i></div>
+  <div class="row"><div><b class="${room<a.mll*.35?'dn':''}">${usd(room)}</b>room above floor</div><div><b class="${cls(a.today)}">${usd(a.today)}</b>today</div><div><b>${c.n}</b>trades</div><div><b>${c.days}</b>days</div><div><b>${esc(c.start)}</b>started</div><div><b>${a.passed} / ${a.blown}</b>passed / blown</div></div>
+  ${a.log.length?'<div class="tw"><table style="margin-top:6px">'+a.log.map(x=>`<tr><td>${tm(x.t)}</td><td>${esc(x.strat)}</td><td>${esc(x.sym)}</td><td class="${x.side==='LONG'?'up':'dn'}">${x.side}</td><td class="${cls(x.usd)}">${usd(x.usd)}</td><td class="mute">${usd(x.bal)}</td></tr>`).join('')+'</table></div>':''}</div>`}).join('')}
 function research(r){if(!r)return;const c=r.chosen;
  $('rs').innerHTML=`Last run ${esc(r.ran)} · chosen on ${esc(r.dev)}, checked on the locked exam ${esc(r.lock)}.<br><b class="up">Recommended: ${esc(c.name)} · ${esc(c.sizing)}</b> → full-history pass ${pct(c.full_pass)} / blow ${pct(c.full_blow)}, win rate ${pct(c.win)}, exam ${rr(c.lock_net)} per trade`;
  $('rt').innerHTML=r.rows.slice(0,8).map((x,k)=>`<tr${k===0?' style="background:#0f2a1a"':''}><td style="white-space:normal">${k+1}. ${esc(x.name)} · <span class="mute">${esc(x.sizing)}</span><br><span class="mute">win</span> ${pct(x.win)} · <span class="mute">exam</span> <span class="${cls(x.lock_net)}">${rr(x.lock_net)}</span> · <span class="mute">pass</span> ${pct(x.full_pass)} · <span class="mute">blow</span> ${pct(x.full_blow)}</td></tr>`).join('')}
-async function poll(){try{S=await (await fetch('/api/state',{cache:'no-store'})).json();render();research(S.research)}catch(e){$('er').textContent='Bot not reachable. Is the service running?'}}
+async function poll(){try{S=await (await fetch('/api/state',{cache:'no-store'})).json();render();research(S.research);accounts(S.accounts)}catch(e){$('er').textContent='Bot not reachable. Is the service running?'}}
 poll();setInterval(poll,15000);
 }
 </script></body></html>"""
