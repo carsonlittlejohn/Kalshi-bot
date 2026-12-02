@@ -49,6 +49,10 @@ SYMBOLS        = [s.strip().upper() for s in env("SYMBOLS", "QQQ,GLD,USO").split
 LUCID_PLAN     = env("LUCID_PLAN", "pro")
 RISK_DOLLARS   = env("RISK_DOLLARS", 350.0)
 STRATS         = [s.strip() for s in env("STRATS", "sweep_pd,tjr,silver_bul,ifvg,orb5,orb15,vwap_pb,sci_trend,gap_go,ema_cross,rsi2_mr,bb_mr,last30,noise_mom").split(",") if s.strip()]
+SWEEP_RR       = env("SWEEP_RR", 2.0)          # sweep_pd target in R
+SWEEP_BE       = env("SWEEP_BE", 1)            # sweep_pd: 1 = move stop to break-even after break of structure
+ORB5_RR        = env("ORB5_RR", 10.0)          # orb5 target in R (else exits at day end)
+BB_K           = env("BB_K", 2.0)              # bb_mr band width in standard deviations
 GAP_MIN        = env("GAP_MIN", 0.15)          # gap_go: minimum opening gap, % of previous close
 GAP_RR         = env("GAP_RR", 2.5)            # gap_go: target in R
 GAP_STOP       = env("GAP_STOP", "swing")      # gap_go: "or" = other side of 5-min range, "swing" = low of last 10 bars
@@ -433,6 +437,7 @@ class SweepPD(Strategy):
     def reset(self):
         super().reset()
         self.done = {1: False, -1: False}
+        self.rr = SWEEP_RR
 
     def signal(self, cx, n, m):
         for s in (1, -1):
@@ -452,7 +457,7 @@ class SweepPD(Strategy):
                             if not best or d < best[0]:
                                 best = (d, ce)
                     if best:
-                        return {"s": s, "entry": best[1], "stop": lo - self.buf(cx, n), "be": hi, "src": src}
+                        return {"s": s, "entry": best[1], "stop": lo - self.buf(cx, n), "be": hi if SWEEP_BE else None, "src": src}
         return None
 
 
@@ -525,6 +530,10 @@ class IFVG(Strategy):
 
 class ORB5(Strategy):
     name, windows, max_trades, rr = "orb5", [("09:34", "09:36")], 1, 10.0
+
+    def reset(self):
+        super().reset()
+        self.rr = ORB5_RR
 
     def describe(self):
         return "trades once at 9:35 AM ET"
@@ -675,7 +684,7 @@ class BBRevert(Strategy):
         mu, sd = cx.bb
         c5 = cx.c5h[-1]
         for s in (1, -1):
-            band = (mu - 2 * sd) if s > 0 else -(mu + 2 * sd)
+            band = (mu - BB_K * sd) if s > 0 else -(mu + BB_K * sd)
             if c5 * s < band:
                 entry, target = cx.C(n, s), mu * s
                 if target > entry:
