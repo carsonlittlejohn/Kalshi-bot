@@ -96,7 +96,12 @@ def s_momentum_55(c):
     return sig if sig and sig[1] >= 55 else None
 
 # Dec 2026: "previous" (coin flip, ~break-even) and plain "momentum" (lost money at 40-55c) switched off.
-STRATEGIES = {"momentum_55": s_momentum_55, "late_leader": s_late_leader}
+def s_combo(c):
+    """Both in one: momentum_55 early in the window; if it didn't trade, late_leader near the end.
+    One trade per window at most, so no doubled-up risk."""
+    return s_momentum_55(c) or s_late_leader(c)
+
+STRATEGIES = {"combo": s_combo, "momentum_55": s_momentum_55, "late_leader": s_late_leader}
 
 
 # ============================ HTTP helpers ============================
