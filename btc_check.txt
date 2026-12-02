@@ -1,0 +1,37 @@
+# Why is the BTC 15-min paper bot losing? Reads the bot's own paper ledger. Changes nothing.
+import json, os
+D = "/opt/kalshi/data" if os.path.exists("/opt/kalshi/data/paper_trades.json") else "data"
+P = json.load(open(f"{D}/paper_trades.json"))
+W = {w["ticker"]: w for w in json.load(open(f"{D}/windows.json"))}
+T = [t for t in P if t.get("result") in ("win", "loss")]
+print(f"settled paper trades: {len(T)}  (open: {len(P)-len(T)})")
+if T:
+    import datetime as dt
+    print("from", dt.datetime.fromtimestamp(min(t["time"] for t in T)).date(), "to", dt.datetime.fromtimestamp(max(t["time"] for t in T)).date())
+def row(label, X):
+    if not X: return
+    n = len(X); w = sum(t["result"] == "win" for t in X)
+    px = sum(t["price"] for t in X) / n
+    fee = sum(t["fee"] / t["contracts"] * 100 for t in X) / n
+    pnl = sum(t["pnl"] for t in X)
+    need = px + fee
+    print(f"  {label:18} n={n:4} win={w/n*100:5.1f}%  need={need:5.1f}%  edge={w/n*100-need:+5.1f}  avg price={px:4.1f}c  P&L=${pnl:+8.2f}")
+for s in sorted({t["strategy"] for t in T}):
+    X = [t for t in T if t["strategy"] == s]
+    print(f"\n===== {s}")
+    row("ALL", X)
+    print(" by price paid:")
+    for a, b in [(0, 40), (40, 55), (55, 65), (65, 75), (75, 85), (85, 100)]:
+        row(f"{a}-{b}c", [t for t in X if a <= t["price"] < b])
+    print(" by BTC distance from target:")
+    for a, b in [(0, .03), (.03, .06), (.06, .10), (.10, .15), (.15, .25), (.25, 9)]:
+        row(f"{a:.2f}-{b:.2f}%", [t for t in X if a <= abs(t.get("dist") or 0) < b])
+    print(" by side:")
+    for sd in ("yes", "no"):
+        row(sd.upper(), [t for t in X if t["side"] == sd])
+    print(" by hour (Central):")
+    for a, b in [(0, 6), (6, 12), (12, 18), (18, 24)]:
+        row(f"{a:02d}-{b:02d}h", [t for t in X if a <= (dt.datetime.fromtimestamp(t["time"], dt.timezone.utc).hour - 6) % 24 < b])
+    print(" last 50 vs before:")
+    row("before", X[:-50]); row("last 50", X[-50:])
+print("\nedge = win% minus the win% you need to break even (price + fee). Negative = paying too much for the odds.")
