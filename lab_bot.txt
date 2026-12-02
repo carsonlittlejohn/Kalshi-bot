@@ -62,7 +62,7 @@ MAX_STOP_PCT   = env("MAX_STOP_PCT", 0.80)
 BACKTEST_DAYS  = env("BACKTEST_DAYS", 730)
 COST_PER_MICRO = env("COST_PER_MICRO", 1.00)
 SLIP_TICKS     = env("SLIP_TICKS", 1)
-FUT = {"QQQ": ("MNQ", 41.0, 2.0, 0.50), "GLD": ("MGC", 10.9, 10.0, 1.00), "SPY": ("MES", 10.0, 5.0, 1.25), "USO": ("MCL", 0.9, 100.0, 1.00),
+FUT = {"QQQ": ("MNQ", 41.0, 2.0, 0.50), "GLD": ("MGC", 10.9, 10.0, 1.00), "SPY": ("MES", 10.0, 5.0, 1.25), "USO": ("MCL", 0.9, 100.0, 1.00), "SLV": ("SIL", 1.08, 1000.0, 5.00),
        "IWM": ("M2K", 10.0, 5.0, 0.50), "DIA": ("MYM", 100.0, 0.5, 0.50)}
 PLANS = {
     "pro":  {"name": "LucidPro 50K",  "target": 3000, "mll": 2000, "dll": 1200, "consistency": None, "max_micros": 40},
@@ -948,19 +948,23 @@ def brief(trades):
 
 # ============================ jobs ============================
 def run_backtest():
-    hist = {}
-    for sym in SYMBOLS:
-        STATUS["backtest"] = f"downloading {sym} history (first run ~5 min per market)..."
-        hist[sym] = load_history(sym)
-    days = sorted({et_date(b[0]) for s in SYMBOLS for b in hist[s] if et_min(b[0]) >= RTH_A})
+    hist, days = {}, set()
     by_strat = {k: [] for k in STRATS}
-    for sym in SYMBOLS:
+    for sym in SYMBOLS:                                # one market at a time to save memory
+        STATUS["backtest"] = f"downloading {sym} history (first run ~5 min per market)..."
+        bars = load_history(sym)
+        bd = [et_date(b[0]) for b in bars]
+        days |= {d for d, b in zip(bd, bars) if et_min(b[0]) >= RTH_A}
         STATUS["backtest"] = f"backtesting {sym}..."
         cx = Ctx(sym, record=False)
-        for b in hist[sym]:
+        for b in bars:
             cx.process(b)
         for tr in cx.traders:
             by_strat[tr.st.name] += tr.trades
+        keep = set(sorted(set(bd))[-6:])
+        hist[sym] = [b for d, b in zip(bd, bars) if d in keep]   # only the last days are kept for live warm-up
+        del bars, bd, cx
+    days = sorted(days)
     STATUS["backtest"] = "scoring against Lucid rules..."
     board = []
     now = datetime.now(ET).date()
@@ -1153,7 +1157,7 @@ function render(){const s=S,P=s.plan;
   return `<tr><td>${esc(r.strat)}</td><td>${a.n}</td><td>${a.n?pct(a.win_rate):'–'}</td><td class="${cls(a.avg_R)}">${a.n?rr(a.avg_R):'–'}</td><td class="${cls(a.pnl)}">${a.n?usd(a.pnl):'–'}</td><td class="${cls(r.filtered.avg_R)}">${r.filtered.n?rr(r.filtered.avg_R)+' ('+r.filtered.n+')':'–'}</td><td>${A?esc(A.result)+' '+usd(A.bal):'–'}</td></tr>`}).join('');
  $('lt').innerHTML=s.recent.length?'<tr class="mute"><td>exit (ET)</td><td>strategy</td><td>ETF</td><td>side</td><td>entry</td><td>exit</td><td>R</td><td>$</td></tr>'+s.recent.map(t=>`<tr><td>${tm(t.t_exit)}</td><td>${esc(t.strat)}</td><td>${esc(t.sym)}</td><td class="${t.side==='LONG'?'up':'dn'}">${t.side}</td><td>${t.entry}</td><td>${t.exit}</td><td class="${cls(t.R)}">${rr(t.R)}</td><td class="${cls(t.pnl)}">${usd(t.pnl)}</td></tr>`).join(''):'<tr><td class="mute">No live paper trades yet</td></tr>';}
 function research(r){if(!r)return;const c=r.chosen;
- $('rs').innerHTML=`Last run ${esc(r.ran)} · chosen on ${esc(r.dev)}, checked on the locked exam ${esc(r.lock)}.<br><b class="up">Best: ${esc(c.name)} · ${esc(c.sizing)}</b> → full-history pass ${pct(c.full_pass)} / blow ${pct(c.full_blow)}, win rate ${pct(c.win)}, exam ${rr(c.lock_net)} per trade`;
+ $('rs').innerHTML=`Last run ${esc(r.ran)} · chosen on ${esc(r.dev)}, checked on the locked exam ${esc(r.lock)}.<br><b class="up">Recommended: ${esc(c.name)} · ${esc(c.sizing)}</b> → full-history pass ${pct(c.full_pass)} / blow ${pct(c.full_blow)}, win rate ${pct(c.win)}, exam ${rr(c.lock_net)} per trade`;
  $('rt').innerHTML=r.rows.slice(0,8).map((x,k)=>`<tr${k===0?' style="background:#0f2a1a"':''}><td style="white-space:normal">${k+1}. ${esc(x.name)} · <span class="mute">${esc(x.sizing)}</span><br><span class="mute">win</span> ${pct(x.win)} · <span class="mute">exam</span> <span class="${cls(x.lock_net)}">${rr(x.lock_net)}</span> · <span class="mute">pass</span> ${pct(x.full_pass)} · <span class="mute">blow</span> ${pct(x.full_blow)}</td></tr>`).join('')}
 async function poll(){try{S=await (await fetch('/api/state',{cache:'no-store'})).json();render();research(S.research)}catch(e){$('er').textContent='Bot not reachable. Is the service running?'}}
 poll();setInterval(poll,15000);
