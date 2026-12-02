@@ -400,6 +400,7 @@ class Trader:
         tr = {"strat": self.st.name, "sym": cx.sym, "fut": cx.fut[0], "side": "LONG" if s > 0 else "SHORT",
               "src": p.get("src", ""), "t_fill": p["t_fill"], "t_exit": t, "date": et_date(t),
               "entry": round(p["entry"] * s, 3), "stop0": round((p["entry"] - p["risk"]) * s, 3),
+              "trend": (0 if len(cx.closes) < 20 else (1 if cx.closes[-1] > sum(cx.closes[-20:]) / 20 else -1)),
               "exit": round(px_m * s, 3), "why": why, "R": round(r, 3), "micros": p["micros"], "pnl": round(pnl, 2), "f": p.get("f", {})}
         self.trades.append(tr)
         if cx.record:
@@ -1034,7 +1035,7 @@ def run_backtest():
             cx.process(b)
         for tr in cx.traders:
             by_strat[tr.st.name] += tr.trades
-        keep = set(sorted(set(bd))[-6:])
+        keep = set(sorted(set(bd))[-30:])                          # 30 days so the 20-day trend is ready live
         hist[sym] = [b for d, b in zip(bd, bars) if d in keep]   # only the last days are kept for live warm-up
         del bars, bd, cx
     days = sorted(days)
@@ -1132,6 +1133,9 @@ ACCOUNTS = [
     {"id": "C", "name": "Slow & safe: same as A at $125/trade (lower blow risk, slower pass)",
      "match": lambda t: (t["strat"] == "sweep_pd" and t["sym"] in ("QQQ", "GLD", "USO")) or (t["strat"] == "orb5" and t["sym"] == "QQQ"),
      "sizing": "fixed", "risk": 125.0},
+    {"id": "D", "name": "New: sweep_pd on all 7 markets, only with the 20-day trend (TJR rule) · LucidPro · $250/trade",
+     "match": lambda t: t["strat"] == "sweep_pd" and (t.get("trend", 0) == 0 or (t["trend"] > 0) == (t["side"] == "LONG")),
+     "sizing": "fixed", "risk": 250.0},
 ]
 
 def run_account(acct, trades):
