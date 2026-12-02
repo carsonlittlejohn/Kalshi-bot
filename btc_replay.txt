@@ -1,0 +1,84 @@
+# BTC 15-min replay test. Reads the bot's own 5-second price log (ticks.csv) and the settled results
+# (windows.json), then replays every recorded window through each strategy version, as if it had traded.
+# Honest rules: buys at the real ask that was showing, pays the real Kalshi fee (100-contract size),
+# one trade per window per version, nothing tuned. Every version is shown for BOTH halves of the history:
+# a version is only worth trusting if it makes money in both.
+import csv, json, math, os, datetime as dt
+D = "/opt/kalshi/data" if os.path.exists("/opt/kalshi/data/ticks.csv") else "data"
+RES = {w["ticker"]: w for w in json.load(open(f"{D}/windows.json")) if w.get("result") in ("yes", "no")}
+
+def fee_c(cents, n=100):  # Kalshi taker fee per contract, in cents, at n contracts
+    p = cents / 100
+    return math.ceil(round(0.07 * n * p * (1 - p) * 100, 6)) / n
+
+def V(lo_s, hi_s, dmin, pmin, pmax, dmax=99):
+    def f(c):
+        if not lo_s <= c["secs_left"] <= hi_s or c["dist"] is None or not dmin <= abs(c["dist"]) < dmax:
+            return None
+        side = "yes" if c["dist"] > 0 else "no"
+        ask = c["yes_ask"] if side == "yes" else c["no_ask"]
+        return (side, ask) if ask and pmin <= ask <= pmax else None
+    return f
+
+VERSIONS = {
+    # the live strategies, exactly as the bot runs them
+    "late_leader (live)":        V(120, 240, 0.10, 60, 88),
+    "momentum_55 (live)":        V(720, 840, 0.03, 55, 70),
+    # late_leader variations: one change each
+    "late: 0.08% away":          V(120, 240, 0.08, 60, 88),
+    "late: 0.15% away":          V(120, 240, 0.15, 60, 88),
+    "late: max 85c":             V(120, 240, 0.10, 60, 85),
+    "late: max 92c":             V(120, 240, 0.10, 60, 92),
+    "late: 1-3 min left":        V(60, 180, 0.10, 60, 88),
+    "late: 3-5 min left":        V(180, 300, 0.10, 60, 88),
+    "late: 5-7 min left":        V(300, 420, 0.15, 60, 88),
+    # momentum variations
+    "mom: 0.06%+ away":          V(720, 840, 0.06, 55, 70),
+    "mom: 0.10%+ away":          V(720, 840, 0.10, 55, 75),
+}
+
+trades = {k: [] for k in VERSIONS}
+cur, taken, n_ticks = None, set(), 0
+with open(f"{D}/ticks.csv", newline="") as fh:
+    for r in csv.DictReader(fh):
+        n_ticks += 1
+        tk = r.get("ticker")
+        if tk != cur:
+            cur, taken = tk, set()
+        w = RES.get(tk)
+        try:
+            btc, tgt, secs = float(r["btc_avg"]), float(r["target"]), float(r["secs_left"])
+            ya = float(r["yes_ask"]) if r["yes_ask"] not in ("", "None") else None
+            na = float(r["no_ask"]) if r["no_ask"] not in ("", "None") else None
+        except (ValueError, TypeError, KeyError):
+            continue
+        if not w or not tgt or secs <= 15:
+            continue
+        c = {"secs_left": secs, "dist": (btc - tgt) / tgt * 100, "yes_ask": ya, "no_ask": na}
+        for k, fn in VERSIONS.items():
+            if k in taken:
+                continue
+            sig = fn(c)
+            if sig and sig[1] and 1 <= sig[1] <= 99:
+                taken.add(k)
+                win = w["result"] == sig[0]
+                trades[k].append({"close": w["close"], "side": sig[0], "price": sig[1],
+                                  "win": win, "pc": (100 if win else 0) - sig[1] - fee_c(sig[1])})
+
+closes = sorted({t["close"] for L in trades.values() for t in L})
+if not closes:
+    print("No replayable windows yet: the price log has no settled windows to match."); raise SystemExit
+mid = closes[len(closes) // 2]
+day = lambda t: dt.datetime.fromtimestamp(t).strftime("%b %d")
+print(f"Replayed {n_ticks:,} price ticks · {len(RES)} settled windows · {day(closes[0])} to {day(closes[-1])} · halves split at {day(mid)}\n")
+print(f"{'version':24} {'trades':>6} {'win':>5} {'¢/contract':>10} {'1st half':>9} {'2nd half':>9}  {'$ per 100-contract trade':>8}")
+def avg(L): return sum(t["pc"] for t in L) / len(L) if L else float("nan")
+for k, L in trades.items():
+    if not L:
+        print(f"{k:24} {0:6}"); continue
+    a, b = [t for t in L if t["close"] < mid], [t for t in L if t["close"] >= mid]
+    both = a and b and avg(a) > 0 and avg(b) > 0
+    print(f"{k:24} {len(L):6} {sum(t['win'] for t in L)/len(L)*100:4.0f}% {avg(L):+9.1f}c {avg(a):+8.1f}c {avg(b):+8.1f}c  {avg(L):+7.2f}"
+          + ("   <- + in both halves" if both else ""))
+print("\n¢/contract = average profit per contract after fees. $ per trade at 100 contracts = the same number in dollars.")
+print("Only trust a version that is + in BOTH halves and has 100+ trades. The best-looking row is partly luck: we tested 11.")

@@ -101,10 +101,11 @@ def s_combo(c):
     One trade per window at most, so no doubled-up risk."""
     return s_momentum_55(c) or s_late_leader(c)
 
-STRATEGIES = {"combo": s_combo, "combo_stop10": s_combo, "combo_stop15": s_combo,
-              "momentum_55": s_momentum_55, "late_leader": s_late_leader}
-# Stop-loss test (paper): sell early at the real bid if our side's price drops this many cents below what we paid.
-STOPS = {"combo_stop10": 10, "combo_stop15": 15}
+# Dec 2 2026: combo and its 10c/15c stop-loss versions switched off. The stops sold 60-70% of trades early,
+# turning winners into losers, and combo lost because momentum_55's entries do. History stays in the ledger.
+STRATEGIES = {"late_leader": s_late_leader, "momentum_55": s_momentum_55}
+# Stop-loss test (paper): strategy name -> cents. Empty = no stops.
+STOPS = {}
 
 
 # ============================ HTTP helpers ============================
