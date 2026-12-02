@@ -101,7 +101,10 @@ def s_combo(c):
     One trade per window at most, so no doubled-up risk."""
     return s_momentum_55(c) or s_late_leader(c)
 
-STRATEGIES = {"combo": s_combo, "momentum_55": s_momentum_55, "late_leader": s_late_leader}
+STRATEGIES = {"combo": s_combo, "combo_stop10": s_combo, "combo_stop15": s_combo,
+              "momentum_55": s_momentum_55, "late_leader": s_late_leader}
+# Stop-loss test (paper): sell early at the real bid if our side's price drops this many cents below what we paid.
+STOPS = {"combo_stop10": 10, "combo_stop15": 15}
 
 
 # ============================ HTTP helpers ============================
@@ -317,6 +320,20 @@ def recorder():
                 tw.writerow([datetime.now(timezone.utc).isoformat(timespec="seconds"), round(price, 2) if price else "",
                              len(feeds), tk, mk["target"], mk["yes_bid"], mk["yes_ask"], mk["no_ask"], round(secs_left or 0)])
                 tf.flush()
+                # ---- stop-losses (paper) ----
+                for tr_ in paper:
+                    stop = STOPS.get(tr_["strategy"])
+                    if not stop or tr_["ticker"] != tk or tr_.get("result") is not None:
+                        continue
+                    bid = mk["yes_bid"] if tr_["side"] == "yes" else mk.get("no_bid")
+                    if bid is None and tr_["side"] == "no" and mk["yes_ask"] is not None:
+                        bid = round(100 - mk["yes_ask"], 1)
+                    if bid is not None and 1 <= bid <= tr_["price"] - stop:
+                        efee = fee_dollars(tr_["contracts"], bid)
+                        tr_["fee"] = round(tr_["fee"] + efee, 2)
+                        tr_["exit"] = bid
+                        tr_["pnl"] = round(tr_["contracts"] * bid / 100 - tr_["cost"] - tr_["fee"], 2)
+                        tr_["result"] = "cut"
                 # ---- strategies ----
                 if price and mk["target"] and secs_left and secs_left > 15:
                     done_ws = sorted((x for x in windows.values() if x.get("result") and x["close"] and x["close"] < close),
