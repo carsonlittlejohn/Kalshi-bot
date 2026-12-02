@@ -3,7 +3,7 @@ import json, os
 D = "/opt/kalshi/data" if os.path.exists("/opt/kalshi/data/paper_trades.json") else "data"
 P = json.load(open(f"{D}/paper_trades.json"))
 W = {w["ticker"]: w for w in json.load(open(f"{D}/windows.json"))}
-T = [t for t in P if t.get("result") in ("win", "loss")]
+T = [t for t in P if t.get("result") in ("win", "loss", "cut")]   # "cut" = sold early by a stop-loss
 print(f"settled paper trades: {len(T)}  (open: {len(P)-len(T)})")
 if T:
     import datetime as dt
@@ -14,8 +14,11 @@ def row(label, X):
     px = sum(t["price"] for t in X) / n
     fee = sum(t["fee"] / t["contracts"] * 100 for t in X) / n
     pnl = sum(t["pnl"] for t in X)
+    cuts = sum(t["result"] == "cut" for t in X)
+    per_c = sum(t["pnl"] / t["contracts"] * 100 for t in X) / n
     need = px + fee
-    print(f"  {label:18} n={n:4} win={w/n*100:5.1f}%  need={need:5.1f}%  edge={w/n*100-need:+5.1f}  avg price={px:4.1f}c  P&L=${pnl:+8.2f}")
+    extra = f"  cut={cuts}" if cuts else ""
+    print(f"  {label:18} n={n:4} win={w/n*100:5.1f}%  need={need:5.1f}%  edge={w/n*100-need:+5.1f}  avg price={px:4.1f}c  per contract={per_c:+5.1f}c  P&L=${pnl:+8.2f}{extra}")
 for s in sorted({t["strategy"] for t in T}):
     X = [t for t in T if t["strategy"] == s]
     print(f"\n===== {s}")
@@ -34,4 +37,6 @@ for s in sorted({t["strategy"] for t in T}):
         row(f"{a:02d}-{b:02d}h", [t for t in X if a <= (dt.datetime.fromtimestamp(t["time"], dt.timezone.utc).hour - 6) % 24 < b])
     print(" last 50 vs before:")
     row("before", X[:-50]); row("last 50", X[-50:])
-print("\nedge = win% minus the win% you need to break even (price + fee). Negative = paying too much for the odds.")
+print("\nper contract = average profit per contract in cents after fees: the fair way to compare strategies, whatever the size.")
+print("For stop-loss versions (cut > 0), judge by 'per contract' and P&L, not edge.")
+print("edge = win% minus the win% you need to break even (price + fee). Negative = paying too much for the odds.")
