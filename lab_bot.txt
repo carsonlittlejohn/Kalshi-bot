@@ -1056,6 +1056,9 @@ ACCOUNTS = [
      "sizing": "fixed", "risk": 250.0},
     {"id": "B", "name": "Contender: sweep_pd on all 7 markets · LucidPro · smart sizing",
      "match": lambda t: t["strat"] == "sweep_pd", "sizing": "smart", "risk": 350.0},
+    {"id": "C", "name": "Slow & safe: same as A at $125/trade (lower blow risk, slower pass)",
+     "match": lambda t: (t["strat"] == "sweep_pd" and t["sym"] in ("QQQ", "GLD", "USO")) or (t["strat"] == "orb5" and t["sym"] == "QQQ"),
+     "sizing": "fixed", "risk": 125.0},
 ]
 
 def run_account(acct, trades):

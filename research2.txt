@@ -106,7 +106,7 @@ for name, X in setups.items():
     dv, lk = [t for t in X if t["date"] < cut], [t for t in X if t["date"] >= cut]
     for plan in ("pro", "flex"):
         P = m.PLANS[plan]
-        for pol in ("fixed $250", "fixed $350", "smart"):
+        for pol in ("fixed $100", "fixed $150", "fixed $250", "fixed $350", "smart"):
             dpass, dblow, _ = sim(dv, dev, pol, P)
             fpass, fblow, fdays = sim(X, days, pol, P)
             rows.append({"name": name, "sizing": f"{P['name'].split()[0]} · {pol}", "n": len(X),
