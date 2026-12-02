@@ -16,6 +16,11 @@ Strategies (all trade long and short; prices for QQQ->MNQ, GLD->MGC, SPY->MES):
               midpoint. 2R.
   vwap_pb     VWAP trend pullback: price holding above (below) a rising (falling) VWAP pulls back
               to it, then breaks the prior candle. 2R.
+  ema_cross   5-min 9/21 EMA cross with VWAP filter. 2R.
+  rsi2_mr     5-min RSI(2) extreme in the direction of the 50-EMA trend (Connors-style). 1.5R.
+  bb_mr       5-min close outside a 20/2 Bollinger band, target the middle band.
+  last30      Intraday momentum (Gao, Han, Li & Zhou 2018): first 30 min sets the direction for 3:30-3:55 PM.
+  noise_mom   Noise-area breakout (Zarattini, Aziz & Barbon 2024), checked every 30 min. 3R.
   gap_go      Gap direction + 5-min range break (modeled on Collective2's ares system). 2.5R.
   sci_trend   Trend + correction into liquidity (approximation of Trades By Sci's course topics):
               5m uptrend, 1m pullback sweeps a recent low, 1m break of structure. 2R.
@@ -40,10 +45,10 @@ ALPACA_KEY     = env("ALPACA_KEY", "")
 ALPACA_SECRET  = env("ALPACA_SECRET", "")
 HOST           = env("HOST", "127.0.0.1")
 PORT           = env("PORT", 8788)
-SYMBOLS        = [s.strip().upper() for s in env("SYMBOLS", "QQQ,GLD,SPY").split(",") if s.strip()]
+SYMBOLS        = [s.strip().upper() for s in env("SYMBOLS", "QQQ,GLD,USO").split(",") if s.strip()]
 LUCID_PLAN     = env("LUCID_PLAN", "pro")
 RISK_DOLLARS   = env("RISK_DOLLARS", 350.0)
-STRATS         = [s.strip() for s in env("STRATS", "sweep_pd,tjr,silver_bul,ifvg,orb5,orb15,vwap_pb,sci_trend,gap_go").split(",") if s.strip()]
+STRATS         = [s.strip() for s in env("STRATS", "sweep_pd,tjr,silver_bul,ifvg,orb5,orb15,vwap_pb,sci_trend,gap_go,ema_cross,rsi2_mr,bb_mr,last30,noise_mom").split(",") if s.strip()]
 GAP_MIN        = env("GAP_MIN", 0.15)          # gap_go: minimum opening gap, % of previous close
 GAP_RR         = env("GAP_RR", 2.5)            # gap_go: target in R
 GAP_STOP       = env("GAP_STOP", "swing")      # gap_go: "or" = other side of 5-min range, "swing" = low of last 10 bars
@@ -52,7 +57,7 @@ MAX_STOP_PCT   = env("MAX_STOP_PCT", 0.80)
 BACKTEST_DAYS  = env("BACKTEST_DAYS", 730)
 COST_PER_MICRO = env("COST_PER_MICRO", 1.00)
 SLIP_TICKS     = env("SLIP_TICKS", 1)
-FUT = {"QQQ": ("MNQ", 41.0, 2.0, 0.50), "GLD": ("MGC", 10.9, 10.0, 1.00), "SPY": ("MES", 10.0, 5.0, 1.25),
+FUT = {"QQQ": ("MNQ", 41.0, 2.0, 0.50), "GLD": ("MGC", 10.9, 10.0, 1.00), "SPY": ("MES", 10.0, 5.0, 1.25), "USO": ("MCL", 0.9, 100.0, 1.00),
        "IWM": ("M2K", 10.0, 5.0, 0.50), "DIA": ("MYM", 100.0, 0.5, 0.50)}
 PLANS = {
     "pro":  {"name": "LucidPro 50K",  "target": 3000, "mll": 2000, "dll": 1200, "consistency": None, "max_micros": 40},
@@ -142,6 +147,9 @@ class Ctx:
         self.day, self.prev = None, None
         self.traders = [Trader(self, STRATEGIES[k]()) for k in STRATS if k in STRATEGIES]
         self.last_price = None
+        self.c5h, self.bb, self.rsi2, self._ru, self._rd = [], None, None, None, None
+        self.ema, self.ema_prev = {9: None, 21: None, 50: None}, {9: None, 21: None, 50: None}
+        self.ranges, self.moves_hist, self.new5, self.feat = [], [], False, {}
         self.reset_day()
 
     def reset_day(self):
@@ -168,6 +176,9 @@ class Ctx:
                     tr.end_of_day()
                 if self.c:
                     self.prev = list(zip(self.t, self.o, self.h, self.l, self.c))
+                    self.ranges = (self.ranges + [(max(self.h) - min(self.l)) / self.c[-1] * 100])[-30:]
+                    o0 = self.o[0]
+                    self.moves_hist = (self.moves_hist + [[abs(x / o0 - 1) for x in self.c]])[-14:]
             self.day = d
             self.reset_day()
             for tr in self.traders:
@@ -184,6 +195,9 @@ class Ctx:
         self.vol += w
         self.vwap.append(self.pv / self.vol)
         n = len(self.c) - 1
+        self.new5 = False
+        if n == 0:
+            self.day_features(t, o)
         k = n - 2                                      # 1m swings (2 bars each side)
         if k >= 2:
             if self.h[k] > max(self.h[k - 2], self.h[k - 1]) and self.h[k] >= max(self.h[k + 1], self.h[k + 2]):
@@ -193,6 +207,7 @@ class Ctx:
         b = (m - RTH_A) // 5                           # 5m bars + 5m swings
         if self.cur5 and self.cur5[0] != b:
             self.b5.append(self.cur5)
+            self.update5(self.cur5[4])
             if len(self.b5) >= 3:
                 a, x, z = self.b5[-3], self.b5[-2], self.b5[-1]
                 if x[2] > a[2] and x[2] > z[2]:
@@ -206,6 +221,36 @@ class Ctx:
             self.cur5[2], self.cur5[3], self.cur5[4] = max(self.cur5[2], h), min(self.cur5[3], l), c
         for tr in self.traders:
             tr.step(n, m)
+
+    def update5(self, c):
+        prev = self.c5h[-1] if self.c5h else None
+        self.c5h = (self.c5h + [c])[-60:]
+        for N in (9, 21, 50):
+            self.ema_prev[N] = self.ema[N]
+            self.ema[N] = c if self.ema[N] is None else self.ema[N] + 2 / (N + 1) * (c - self.ema[N])
+        if prev is not None:
+            up, dn = max(c - prev, 0.0), max(prev - c, 0.0)
+            if self._ru is None:
+                self._ru, self._rd = up, dn
+            else:
+                self._ru, self._rd = (self._ru + up) / 2, (self._rd + dn) / 2
+            self.rsi2 = 100.0 if self._rd == 0 else 100 - 100 / (1 + self._ru / self._rd)
+        w = self.c5h[-20:]
+        if len(w) == 20:
+            mu = sum(w) / 20
+            self.bb = (mu, (sum((x - mu) ** 2 for x in w) / 20) ** 0.5)
+        self.new5 = True
+
+    def day_features(self, t, o):
+        pc = self.prev[-1][4] if self.prev else None
+        gap = (o - pc) / pc * 100 if pc else 0.0
+        rr = None
+        if len(self.ranges) >= 5:
+            avg = sum(self.ranges[-20:]) / len(self.ranges[-20:])
+            rr = self.ranges[-1] / avg if avg else None
+        self.feat = {"gap": "down big" if gap <= -0.5 else "down" if gap <= -0.15 else "up big" if gap >= 0.5 else "up" if gap >= 0.15 else "flat",
+                     "vol": "unknown" if rr is None else "quiet" if rr < 0.8 else "busy" if rr > 1.25 else "normal",
+                     "dow": datetime.fromtimestamp(t, ET).strftime("%a"), "gap_pct": gap}
 
     # ---- helpers used by strategies (mirrored values) ----
     def swings_hi(self, s):
@@ -298,7 +343,11 @@ class Trader:
         if micros < 1:
             return
         self.n_today += 1
-        self.pos = dict(q, micros=micros, t_fill=cx.t[n], be_done=False)
+        g = cx.feat.get("gap_pct", 0.0)
+        f = {k: v for k, v in cx.feat.items() if k != "gap_pct"}
+        f.update(sym=cx.sym, hour=datetime.fromtimestamp(cx.t[n], ET).strftime("%H:00"),
+                 with_gap="flat gap" if abs(g) < 0.15 else ("with gap" if (g > 0) == (q["s"] > 0) else "against gap"))
+        self.pos = dict(q, micros=micros, t_fill=cx.t[n], be_done=False, f=f)
         if not market and cx.L(n, q["s"]) <= q["stop"]:
             self.close(q["stop"], "stop", cx.t[n])
 
@@ -315,7 +364,7 @@ class Trader:
         tr = {"strat": self.st.name, "sym": cx.sym, "fut": cx.fut[0], "side": "LONG" if s > 0 else "SHORT",
               "src": p.get("src", ""), "t_fill": p["t_fill"], "t_exit": t, "date": et_date(t),
               "entry": round(p["entry"] * s, 3), "stop0": round((p["entry"] - p["risk"]) * s, 3),
-              "exit": round(px_m * s, 3), "why": why, "R": round(r, 3), "micros": p["micros"], "pnl": round(pnl, 2)}
+              "exit": round(px_m * s, 3), "why": why, "R": round(r, 3), "micros": p["micros"], "pnl": round(pnl, 2), "f": p.get("f", {})}
         self.trades.append(tr)
         if cx.record:
             with lock:
@@ -577,7 +626,108 @@ class GapGo(Strategy):
         return None
 
 
-STRATEGIES = {k.name: k for k in (SweepPD, TJR, SilverBullet, IFVG, ORB5, ORB15, VWAPPullback, SciTrend, GapGo)}
+def low_n(cx, s, n, k):
+    return min(cx.L(i, s) for i in range(max(0, n - k), n + 1))
+
+
+class EMACross(Strategy):
+    name, windows, max_trades = "ema_cross", [("09:45", "15:30")], 3
+
+    def describe(self):
+        return "waiting for a 5-min 9/21 EMA cross"
+
+    def signal(self, cx, n, m):
+        if not cx.new5 or cx.ema_prev[21] is None:
+            return None
+        for s in (1, -1):
+            if cx.ema[9] * s > cx.ema[21] * s and cx.ema_prev[9] * s <= cx.ema_prev[21] * s and cx.C(n, s) > cx.VW(n, s):
+                return {"s": s, "kind": "market", "entry": cx.C(n, s), "stop": low_n(cx, s, n, 10) - self.buf(cx, n),
+                        "src": "5-min 9/21 EMA cross, VWAP side"}
+        return None
+
+
+class RSI2(Strategy):
+    name, windows, max_trades, rr = "rsi2_mr", [("09:45", "15:30")], 3, 1.5
+
+    def describe(self):
+        return "waiting for a 5-min RSI(2) extreme"
+
+    def signal(self, cx, n, m):
+        if not cx.new5 or cx.rsi2 is None or cx.ema[50] is None:
+            return None
+        for s in (1, -1):
+            r = cx.rsi2 if s > 0 else 100 - cx.rsi2
+            if r < 10 and cx.C(n, s) > cx.ema[50] * s:
+                return {"s": s, "kind": "market", "entry": cx.C(n, s), "stop": low_n(cx, s, n, 15) - self.buf(cx, n),
+                        "src": "RSI(2) extreme with the trend"}
+        return None
+
+
+class BBRevert(Strategy):
+    name, windows, max_trades = "bb_mr", [("10:00", "15:30")], 3
+
+    def describe(self):
+        return "waiting for a 5-min close outside the band"
+
+    def signal(self, cx, n, m):
+        if not cx.new5 or not cx.bb or cx.bb[1] <= 0:
+            return None
+        mu, sd = cx.bb
+        c5 = cx.c5h[-1]
+        for s in (1, -1):
+            band = (mu - 2 * sd) if s > 0 else -(mu + 2 * sd)
+            if c5 * s < band:
+                entry, target = cx.C(n, s), mu * s
+                if target > entry:
+                    return {"s": s, "kind": "market", "entry": entry, "stop": low_n(cx, s, n, 10) - self.buf(cx, n),
+                            "target": target, "src": "outside Bollinger band, target the middle"}
+        return None
+
+
+class Last30(Strategy):
+    name, windows, max_trades, rr = "last30", [("15:29", "15:31")], 1, 50.0
+
+    def describe(self):
+        return "trades once at 3:30 PM ET"
+
+    def signal(self, cx, n, m):
+        if m != 15 * 60 + 29 or n < 30 or not cx.prev:
+            return None
+        pc = cx.prev[-1][4]
+        r = cx.c[29] / pc - 1
+        if abs(r) < 0.0005:
+            return None
+        s = 1 if r > 0 else -1
+        e = cx.C(n, s)
+        return {"s": s, "kind": "market", "entry": e, "stop": e - abs(cx.c[n]) * 0.005, "src": f"first 30 min {r * 100:+.2f}%"}
+
+
+class NoiseMom(Strategy):
+    name, windows, max_trades, rr = "noise_mom", [("10:00", "15:30")], 4, 3.0
+
+    def describe(self):
+        return "checks the noise area every 30 min"
+
+    def signal(self, cx, n, m):
+        if m % 30 != 0 or not cx.prev:
+            return None
+        vals = [d[n] for d in cx.moves_hist if len(d) > n]
+        if len(vals) < 10:
+            return None
+        sig = sum(vals) / len(vals)
+        o0, pc = cx.o[0], cx.prev[-1][4]
+        for s in (1, -1):
+            bound = max(o0, pc) * (1 + sig) if s > 0 else -(min(o0, pc) * (1 - sig))
+            e = cx.C(n, s)
+            if e > bound:
+                stop = max(bound, cx.VW(n, s))
+                if stop < e:
+                    return {"s": s, "kind": "market", "entry": e, "stop": stop, "src": "broke the noise area"}
+        return None
+
+
+STRATEGIES = {k.name: k for k in (SweepPD, TJR, SilverBullet, IFVG, ORB5, ORB15, VWAPPullback, SciTrend, GapGo,
+                                  EMACross, RSI2, BBRevert, Last30, NoiseMom)}
 ABOUT = {
     "sweep_pd": "Previous-day high/low sweep → 1m change of character → FVG midpoint in discount. 2R. 9:30–11:30.",
     "tjr": "TJR: premarket or previous-day high/low sweep → break of structure → entry at the FVG edge. 2R. 9:30–11:30.",
@@ -586,6 +736,11 @@ ABOUT = {
     "orb5": "5-min opening range (Zarattini & Aziz): trade the first candle's direction at 9:35, stop at the range's other side, 10R or close at day end.",
     "orb15": "15-min opening range breakout: first 1m close outside the range, stop at the range midpoint. 2R.",
     "vwap_pb": "VWAP trend pullback: price holding above a rising VWAP pulls back to it, then breaks the prior candle. 2R. 10:00–3:00.",
+    "ema_cross": "Classic trend signal: 5-min 9 EMA crosses the 21 EMA on the VWAP side. 2R. 9:45–3:30.",
+    "rsi2_mr": "Connors-style RSI(2): buy a 5-min RSI(2) under 10 above the 50 EMA (short the mirror). 1.5R.",
+    "bb_mr": "Bollinger mean reversion: 5-min close outside the 20/2 band, target the middle band.",
+    "last30": "Intraday momentum (Gao, Han, Li & Zhou 2018): the first 30 minutes set the direction for 3:30–3:55 PM.",
+    "noise_mom": "Noise-area momentum (Zarattini, Aziz & Barbon 2024): every 30 min, trade a break of the usual daily move range. 3R.",
     "gap_go": "Modeled on Collective2's ares MNQ system: trade only in the opening gap's direction, enter on a break of the 5-min range above/below VWAP. Up to 2 tries. 2.5R.",
     "sci_trend": "Trend + correction (approximation of Trades By Sci's course): 5m uptrend, pullback sweeps a 1m low, 1m break of structure. 2R.",
 }
@@ -652,6 +807,47 @@ def trade_stats(trades, days=None):
     return out
 
 
+DIMS = ("sym", "hour", "gap", "vol", "with_gap", "dow")
+BT_TRADES = {}
+
+def adaptive_pick(trades, min_n=20, lookback=150):
+    """Walk-forward 'learned filter': before each trade, look ONLY at trades already closed. Skip the trade if,
+    across its conditions (market, hour, gap, volatility, with/against gap, weekday), recent results average < 0."""
+    order = sorted(trades, key=lambda t: t["t_fill"])
+    exits = sorted(trades, key=lambda t: t["t_exit"])
+    hist, j, out = {}, 0, []
+    for t in order:
+        while j < len(exits) and exits[j]["t_exit"] <= t["t_fill"]:
+            e = exits[j]
+            j += 1
+            for d in DIMS:
+                hist.setdefault((d, e.get("f", {}).get(d)), []).append(e["R"])
+        sc = []
+        for d in DIMS:
+            h = hist.get((d, t.get("f", {}).get(d)), [])[-lookback:]
+            if len(h) >= min_n:
+                sc.append(sum(h) / len(h))
+        if not sc or sum(sc) / len(sc) > 0:
+            out.append(t)
+    return sorted(out, key=lambda t: t["t_exit"])
+
+def conditions(trades, min_n=30):
+    rows = []
+    for d in DIMS:
+        g = {}
+        for t in trades:
+            g.setdefault(t.get("f", {}).get(d), []).append(t["R"])
+        for k, v in g.items():
+            if k is not None and len(v) >= min_n:
+                rows.append((sum(v) / len(v), f"{d.replace('_', ' ')}: {k}", len(v)))
+    rows.sort(reverse=True)
+    fmt = lambda r: f"{r[1]} {r[0]:+.2f}R (n={r[2]})"
+    return [fmt(r) for r in rows[:3]], [fmt(r) for r in rows[-3:][::-1]] if len(rows) > 3 else []
+
+def brief(trades):
+    return {"n": len(trades), "avg_R": sum(t["R"] for t in trades) / len(trades) if trades else None}
+
+
 # ============================ jobs ============================
 def run_backtest():
     hist = {}
@@ -669,15 +865,23 @@ def run_backtest():
             by_strat[tr.st.name] += tr.trades
     STATUS["backtest"] = "scoring against Lucid rules..."
     board = []
+    now = datetime.now(ET).date()
+    cut12, cut60 = (now - timedelta(days=365)).isoformat(), (now - timedelta(days=60)).isoformat()
     for k, T in by_strat.items():
         T.sort(key=lambda t: t["t_exit"])
+        BT_TRADES[k] = T
         st = trade_stats(T, days)
+        AT = adaptive_pick(T)
+        ast = trade_stats(AT, days)
+        ast.pop("curve", None)
+        best, worst = conditions(T)
         per = {}
         for sym in SYMBOLS:
             ts = [t for t in T if t["sym"] == sym]
             per[sym] = {"n": len(ts), "avg_R": sum(t["R"] for t in ts) / len(ts) if ts else None}
         board.append({"strat": k, "about": ABOUT.get(k, ""), "stats": st, "lucid": lucid_stats(T, days), "per": per,
-                      "recent": T[-8:][::-1]})
+                      "y1": brief([t for t in T if t["date"] >= cut12]), "d60": brief([t for t in T if t["date"] >= cut60]),
+                      "adapt": {"stats": ast, "lucid": lucid_stats(AT, days)}, "best": best, "worst": worst})
     board.sort(key=lambda b: b["stats"].get("avg_R", -9) if b["stats"]["n"] else -9, reverse=True)
     with lock:
         BT.clear()
@@ -759,7 +963,10 @@ def snapshot():
             by = {}
             for t in ts:
                 by.setdefault(t["date"], []).append(t["pnl"])
-            live.append({"strat": k, "stats": trade_stats(ts), "acct": lucid_run(sorted(by.items())) if ts else None})
+            ids = {id(t) for t in adaptive_pick(BT_TRADES.get(k, []) + ts)} if ts else set()
+            lf = [t for t in ts if id(t) in ids]
+            live.append({"strat": k, "stats": trade_stats(ts), "acct": lucid_run(sorted(by.items())) if ts else None,
+                         "filtered": brief(lf)})
         return {"status": STATUS, "plan": PLAN, "risk": RISK_DOLLARS, "symbols": SYMBOLS, "prices": prices,
                 "now": now_rows, "live": live, "recent": trades[-25:][::-1], "bt": BT}
 
@@ -800,7 +1007,7 @@ canvas{width:100%;display:block;height:46px;margin-top:6px}
 <div class="p"><h3>STRATEGY LAB · <span id="pl"></span> · PAPER</h3><div id="st" class="mute"></div><div id="er" class="warn"></div></div>
 <div class="p"><h3>RIGHT NOW</h3><div id="nw"></div></div>
 <div class="p"><h3>BACKTEST LEADERBOARD · <span id="bp"></span></h3>
-<div class="mute" style="font-size:11px">Sorted by average R per trade. <span class="tag g">BOTH HALVES +</span> means profitable in both the first and second half of history. That's the bar for a strategy to be worth paper trading.</div>
+<div class="mute" style="font-size:11px">"Learned filter" re-scores each strategy as if it had only traded where its own <i>earlier</i> results were positive (market, hour, gap, volatility, weekday). It never peeks ahead. "Works best/worst" are hints from the full history and need live confirmation. Sorted by average R per trade. <span class="tag g">BOTH HALVES +</span> means profitable in both the first and second half of history. That's the bar for a strategy to be worth paper trading.</div>
 <div id="bd"></div></div>
 <div class="p"><h3>LIVE PAPER RESULTS BY STRATEGY</h3><div class="tw"><table id="lv"></table></div></div>
 <div class="p"><h3>LATEST LIVE PAPER TRADES</h3><div class="tw"><table id="lt"></table></div></div>
@@ -831,12 +1038,15 @@ function render(){const s=S,P=s.plan;
    <div class="row"><div><b class="${cls(a.avg_R)}">${rr(a.avg_R)}</b>avg / trade</div><div><b>${a.n||0}</b>trades</div><div><b>${a.per_day!=null?a.per_day.toFixed(2):'–'}</b>trades / day</div><div><b>${pct(a.win_rate)}</b>win rate</div>
    <div><b class="${cls(a.h1)}">${rr(a.h1)}</b>1st half</div><div><b class="${cls(a.h2)}">${rr(a.h2)}</b>2nd half</div><div><b class="${cls(a.pnl)}">${usd(a.pnl)}</b>total $</div><div><b>${usd(a.max_dd)}</b>worst drawdown</div>
    <div><b class="${L.pass_rate>=.5?'up':'dn'}">${pct(L.pass_rate)}</b>pass Lucid</div><div><b>${pct(L.fail_rate)}</b>blow</div><div><b>${L.median_days??'–'}</b>days to pass</div>
+   <div><b class="${cls(b.y1.avg_R)}">${rr(b.y1.avg_R)}</b>last 12 mo (${b.y1.n})</div><div><b class="${cls(b.d60.avg_R)}">${rr(b.d60.avg_R)}</b>last 60 days (${b.d60.n})</div>
+   <div><b class="${cls(b.adapt.stats.avg_R)}">${rr(b.adapt.stats.avg_R)}</b>learned filter (${b.adapt.stats.n||0})</div><div><b class="${b.adapt.lucid.pass_rate>=.5?'up':'dn'}">${pct(b.adapt.lucid.pass_rate)}</b>filter pass Lucid</div>
    <div><b>${Object.entries(b.per).map(([k,v])=>`${k} ${v.avg_R==null?'–':(v.avg_R>=0?'+':'')+v.avg_R.toFixed(2)}`).join('<br>')}</b>by market</div></div>
+   <div class="mute" style="font-size:11px;margin-top:6px"><span class="up">Works best:</span> ${b.best.map(esc).join(' · ')||'–'}<br><span class="dn">Works worst:</span> ${b.worst.map(esc).join(' · ')||'–'}</div>
    <canvas data-i="${i}"></canvas></div>`}).join('');
   document.querySelectorAll('canvas[data-i]').forEach(c=>spark(c,B.board[+c.dataset.i].stats.curve));}
  else $('bd').innerHTML=`<span class="mute">${esc(s.status.backtest)}</span>`;
- $('lv').innerHTML='<tr class="mute"><td>strategy</td><td>trades</td><td>win</td><td>avg</td><td>$</td><td>Lucid paper</td></tr>'+s.live.map(r=>{const a=r.stats,A=r.acct;
-  return `<tr><td>${esc(r.strat)}</td><td>${a.n}</td><td>${a.n?pct(a.win_rate):'–'}</td><td class="${cls(a.avg_R)}">${a.n?rr(a.avg_R):'–'}</td><td class="${cls(a.pnl)}">${a.n?usd(a.pnl):'–'}</td><td>${A?esc(A.result)+' '+usd(A.bal):'–'}</td></tr>`}).join('');
+ $('lv').innerHTML='<tr class="mute"><td>strategy</td><td>trades</td><td>win</td><td>avg</td><td>$</td><td>filtered</td><td>Lucid paper</td></tr>'+s.live.map(r=>{const a=r.stats,A=r.acct;
+  return `<tr><td>${esc(r.strat)}</td><td>${a.n}</td><td>${a.n?pct(a.win_rate):'–'}</td><td class="${cls(a.avg_R)}">${a.n?rr(a.avg_R):'–'}</td><td class="${cls(a.pnl)}">${a.n?usd(a.pnl):'–'}</td><td class="${cls(r.filtered.avg_R)}">${r.filtered.n?rr(r.filtered.avg_R)+' ('+r.filtered.n+')':'–'}</td><td>${A?esc(A.result)+' '+usd(A.bal):'–'}</td></tr>`}).join('');
  $('lt').innerHTML=s.recent.length?'<tr class="mute"><td>exit (ET)</td><td>strategy</td><td>ETF</td><td>side</td><td>entry</td><td>exit</td><td>R</td><td>$</td></tr>'+s.recent.map(t=>`<tr><td>${tm(t.t_exit)}</td><td>${esc(t.strat)}</td><td>${esc(t.sym)}</td><td class="${t.side==='LONG'?'up':'dn'}">${t.side}</td><td>${t.entry}</td><td>${t.exit}</td><td class="${cls(t.R)}">${rr(t.R)}</td><td class="${cls(t.pnl)}">${usd(t.pnl)}</td></tr>`).join(''):'<tr><td class="mute">No live paper trades yet</td></tr>';}
 async function poll(){try{S=await (await fetch('/api/state',{cache:'no-store'})).json();render()}catch(e){$('er').textContent='Bot not reachable. Is the service running?'}}
 poll();setInterval(poll,15000);
