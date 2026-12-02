@@ -1213,6 +1213,16 @@ def snapshot():
                 "now": now_rows, "live": live, "recent": trades[-25:][::-1], "bt": BT}
 
 
+def clean_json(x):
+    """Browsers can't read NaN/Infinity in JSON, so turn them into null."""
+    if isinstance(x, float):
+        return x if math.isfinite(x) else None
+    if isinstance(x, dict):
+        return {k: clean_json(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [clean_json(v) for v in x]
+    return x
+
 def chart_data(sym):
     with lock:
         if not sym or sym not in LIVE["ctx"]:
@@ -1252,7 +1262,11 @@ class H(BaseHTTPRequestHandler):
             body, ctype = json.dumps(snapshot()).encode(), "application/json"
         elif self.path.startswith("/api/chart"):
             sym = self.path.split("sym=")[-1].split("&")[0].upper() if "sym=" in self.path else (SYMBOLS[0] if SYMBOLS else "")
-            body, ctype = json.dumps(chart_data(sym)).encode(), "application/json"
+            try:
+                cd = clean_json(chart_data(sym))
+            except Exception as e:
+                cd = {"error": f"Chart error: {type(e).__name__}: {e}", "symbols": SYMBOLS}
+            body, ctype = json.dumps(cd).encode(), "application/json"
         elif self.path.startswith("/chart"):
             body, ctype = CHART_PAGE.encode(), "text/html; charset=utf-8"
         else:
@@ -1401,7 +1415,7 @@ function cards(){if(!D||D.error){$('sg').innerHTML='';$('td').innerHTML='';retur
  const a=D.armed.map(a=>`<div class="card" style="border-left-color:#f59e0b">${esc(a.strat)}: ${esc(a.state)}</div>`).join('');
  $('sg').innerHTML=o+a||'<span class="mute">No setups forming on this market right now.</span>';
  $('td').innerHTML=D.trades.length?D.trades.map(t=>`<div class="card">${tm(t.t_fill)}→${tm(t.t_exit)} · ${esc(t.strat)} <b class="${t.side==='LONG'?'up':'dn'}">${t.side}</b> ${t.entry}→${t.exit} · <b class="${t.R>=0?'up':'dn'}">${t.R>=0?'+':''}${t.R.toFixed(2)}R</b> · ${esc(t.why)}</div>`).join(''):'<span class="mute">None yet today.</span>'}
-async function load(){try{D=await (await fetch('/api/chart?sym='+encodeURIComponent(sym||''),{cache:'no-store'})).json();if(!sym&&D.sym)sym=D.sym;if(D.symbols)tabs(D.symbols);draw();cards()}catch(e){$('st').textContent='Bot not reachable'}}
+async function load(){try{D=await (await fetch('/api/chart?sym='+encodeURIComponent(sym||''),{cache:'no-store'})).json();if(!sym&&D.sym)sym=D.sym;if(D.symbols)tabs(D.symbols);draw();cards()}catch(e){$('st').textContent='Bot not reachable ('+e.message+')'}}
 load();setInterval(load,15000);addEventListener('resize',draw);
 }
 </script></body></html>"""
