@@ -1,0 +1,87 @@
+# Deep test for the futures lab (same idea as late_far_test): uses the lab bot's own code and cached bars.
+#  1. Month by month for each setup (accounts A, B, D and the strategies that looked good live).
+#  2. Neighbours: sweep_pd and orb5 with their target moved up/down. A real edge is smooth.
+#  3. 10,000 re-runs: reshuffle each setup's real trades into random orders and play a LucidPro 50K
+#     evaluation each time ($3,000 target, $2,000 trailing drawdown that locks at +$100). Chance to pass vs blow.
+# Fixed $250 risk per trade, fees + slippage included (the bot's own accounting). Nothing is tuned.
+import json, os, sys, random, datetime as dt
+sys.path.insert(0, "/opt/kalshi"); sys.path.insert(0, ".")
+import smc_bot as m
+
+ALL = [s for s in ["QQQ", "GLD", "USO", "SPY", "IWM", "DIA", "SLV"] if os.path.exists(f"data/bars2_{s}.json")]
+CORE = [s for s in ["QQQ", "GLD", "USO"] if s in ALL]
+RISK = 250.0
+
+def trades_for(strats, **params):
+    for k, v in params.items():
+        setattr(m, k, v)
+    m.RISK_DOLLARS = RISK; m.STRATS = strats
+    T, days = [], set()
+    for s in ALL:
+        B = json.load(open(f"data/bars2_{s}.json"))
+        days |= {m.et_date(b[0]) for b in B if m.et_min(b[0]) >= m.RTH_A}
+        cx = m.Ctx(s, record=False)
+        for b in B:
+            cx.process(b)
+        for tr in cx.traders:
+            T += tr.trades
+        del B
+    return T, sorted(days)
+
+print("Running the base backtest (a few minutes)...", flush=True)
+STR = ["sweep_pd", "orb5", "tjr_rules", "bb_mr", "sci_trend", "ifvg"]
+T, DAYS = trades_for(STR, SWEEP_RR=2.0, ORB5_RR=10.0)
+weeks = len(DAYS) / 5
+with_trend = lambda t: t.get("trend", 0) == 0 or (t["trend"] > 0) == (t["side"] == "LONG")
+SETUPS = {
+    "A: sweep 3 mkts + orb5 QQQ": [t for t in T if (t["strat"] == "sweep_pd" and t["sym"] in CORE) or (t["strat"] == "orb5" and t["sym"] == "QQQ")],
+    "B: sweep_pd 7 mkts":         [t for t in T if t["strat"] == "sweep_pd"],
+    "D: sweep_pd 7 mkts + trend": [t for t in T if t["strat"] == "sweep_pd" and with_trend(t)],
+}
+for k in ["orb5", "tjr_rules", "bb_mr", "sci_trend", "ifvg"]:
+    SETUPS[f"{k} (all mkts)"] = [t for t in T if t["strat"] == k]
+
+avgR = lambda L: sum(t["pnl"] for t in L) / RISK / len(L) if L else float("nan")
+mon = lambda t: t["date"][:7]
+print(f"\nHistory: {DAYS[0]} to {DAYS[-1]} ({len(DAYS)} trading days) · $250 risk per trade\n")
+
+print("1) MONTH BY MONTH (avg R per trade; + = profitable month)")
+months = sorted({t["date"][:7] for t in T})
+for name, L in SETUPS.items():
+    if not L:
+        print(f"  {name}: no trades"); continue
+    by = [(mm, [t for t in L if mon(t) == mm]) for mm in months]
+    good = sum(1 for _, x in by if x and avgR(x) > 0); have = sum(1 for _, x in by if x)
+    print(f"  {name:28} trades={len(L):4} ({len(L)/weeks:.1f}/wk)  avg={avgR(L):+.3f}R  total=${sum(t['pnl'] for t in L):+8.0f}  profitable months {good}/{have}")
+    print("     " + " ".join(f"{mm[2:]}:{avgR(x):+.2f}" if x else f"{mm[2:]}:  -  " for mm, x in by))
+
+print("\n2) NEIGHBOURS (target moved; same entries)")
+for rr in (1.5, 2.0, 2.5, 3.0):
+    L = [t for t in T if t["strat"] == "sweep_pd"] if rr == 2.0 else [t for t in trades_for(["sweep_pd"], SWEEP_RR=rr)[0]]
+    print(f"  sweep_pd target {rr}R   trades={len(L):4}  avg={avgR(L):+.3f}R" + ("   <- live" if rr == 2.0 else ""), flush=True)
+for rr in (3.0, 5.0, 10.0):
+    L = [t for t in T if t["strat"] == "orb5"] if rr == 10.0 else [t for t in trades_for(["orb5"], ORB5_RR=rr)[0]]
+    print(f"  orb5 target {rr:>4}R     trades={len(L):4}  avg={avgR(L):+.3f}R" + ("   <- live" if rr == 10.0 else ""), flush=True)
+
+print("\n3) 10,000 RE-RUN LUCIDPRO 50K EVALUATIONS per setup (trades reshuffled each time)")
+random.seed(11)
+def eval_once(P):
+    eq = peak = 0.0
+    for n in range(1, 2000):
+        eq += random.choice(P); peak = max(peak, eq)
+        if eq >= 3000:
+            return "pass", n
+        if eq <= min(peak - 2000, 100):
+            return "blow", n
+    return "none", 2000
+for name, L in SETUPS.items():
+    if len(L) < 20:
+        print(f"  {name:28} too few trades"); continue
+    P = [t["pnl"] for t in L]
+    R = [eval_once(P) for _ in range(10000)]
+    ps = sum(r[0] == "pass" for r in R) / len(R); bl = sum(r[0] == "blow" for r in R) / len(R)
+    done = sorted(r[1] for r in R if r[0] != "none")
+    n_med = done[len(done) // 2] if done else 0
+    print(f"  {name:28} pass {ps*100:3.0f}%  blow {bl*100:3.0f}%  typical length {n_med} trades (~{n_med/(len(L)/weeks):.0f} weeks)")
+print("\nRead it this way: a real edge is + in most months, smooth across neighbours, and passes more than it blows.")
+print("Re-runs reshuffle real trades, so they show the range of luck; they can't create an edge that isn't there.")
