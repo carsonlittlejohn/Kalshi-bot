@@ -409,6 +409,8 @@ class Trader:
                  with_gap="flat gap" if abs(g) < 0.15 else ("with gap" if (g > 0) == (q["s"] > 0) else "against gap"))
         eff, cross = day_shape(cx, n)
         self.pos = dict(q, micros=micros, t_fill=cx.t[n], be_done=False, f=f, scale=bool(SCALE_OUT), half=False, eff=eff, cross=cross)
+        if cx.record:
+            propose(self, cx, q, n)
         if not market and cx.L(n, q["s"]) <= q["stop"]:
             self.close(q["stop"], "stop", cx.t[n])
 
@@ -1158,6 +1160,94 @@ def live_loop(hist):
                 STATUS["error"] = f"{sym}: {ex}"
         time.sleep(20)
 
+# ============================ trade desk: allow / deny the bot's trades ============================
+DESK_RISK   = env("DESK_RISK", 250.0)      # $ risk per trade for YOUR picks account
+DECIDE_MIN  = env("DECIDE_MIN", 3)         # minutes you have to allow a trade after the bot spots it
+APPROVE_FILE = os.path.join(DATA, "lab_approvals.json")
+APPROVALS = {}
+try:
+    with open(APPROVE_FILE) as _f:
+        APPROVALS = json.load(_f)
+except Exception:
+    APPROVALS = {}
+LIVE["props"] = []
+
+def tkey(t):
+    return f"{t['strat']}|{t['sym']}|{int(t['t_fill'])}"
+
+def propose(trader, cx, q, n):
+    s = q["s"]
+    eff, cross = day_shape(cx, n)
+    LIVE["props"].append({
+        "key": f"{trader.st.name}|{cx.sym}|{int(cx.t[n])}", "strat": trader.st.name, "sym": cx.sym,
+        "fut": cx.fut[0], "ratio": cx.fut[1], "pt_usd": cx.fut[2], "side": "LONG" if s > 0 else "SHORT",
+        "entry": round(q["entry"] * s, 3), "stop": round((q["entry"] - q["risk"]) * s, 3),
+        "target": round(q["target"] * s, 3) if q.get("target") is not None else None,
+        "src": q.get("src", ""), "eff": eff, "cross": cross, "seen": time.time()})
+    LIVE["props"] = LIVE["props"][-60:]
+
+def decide(key, action):
+    with lock:
+        pr = next((x for x in LIVE["props"] if x["key"] == key), None)
+        if not pr:
+            return {"error": "That trade isn't on the desk any more."}
+        if key in APPROVALS:
+            return {"error": "Already decided."}
+        if time.time() - pr["seen"] > DECIDE_MIN * 60:
+            return {"error": f"Too late: trades must be allowed within {DECIDE_MIN} minutes."}
+        APPROVALS[key] = {"a": "allow" if action == "allow" else "deny", "t": time.time()}
+        write_json(APPROVE_FILE, APPROVALS)
+    return {"ok": True}
+
+def track(trades):
+    """How each strategy has done on each market: backtest 2026 so far, and the whole backtest."""
+    out = {}
+    y = datetime.now(ET).strftime("%Y")
+    for k in STRATS:
+        for sym in SYMBOLS:
+            T = [t for t in BT_TRADES.get(k, []) if t["sym"] == sym]
+            Y = [t for t in T if t["date"].startswith(y)]
+            if not T:
+                continue
+            f = lambda L: {"n": len(L), "win": round(sum(t["R"] > 0.05 for t in L) / len(L) * 100) if L else None,
+                           "R": round(sum(t["R"] for t in L) / len(L), 2) if L else None}
+            out.setdefault(sym, []).append(dict(strat=k, all=f(T), year=f(Y)))
+    for sym in out:
+        out[sym].sort(key=lambda r: -((r["year"]["R"] or -9) * min(1, r["year"]["n"] / 30)))
+    return out
+
+_TRACK = {"t": 0, "v": {}}
+def desk_state():
+    if time.time() - _TRACK["t"] > 600:
+        _TRACK["v"], _TRACK["t"] = track(None), time.time()
+    with lock:
+        trades = list(LIVE["trades"])
+        done = {tkey(t): t for t in trades}
+        props = []
+        for pr in reversed(LIVE["props"]):
+            if pr["seen"] < time.time() - 12 * 3600:
+                continue
+            d = dict(pr)
+            ap = APPROVALS.get(pr["key"])
+            age = time.time() - pr["seen"]
+            d["status"] = ap["a"] if ap else ("pending" if age <= DECIDE_MIN * 60 else "expired")
+            d["left"] = max(0, int(DECIDE_MIN * 60 - age))
+            t = done.get(pr["key"])
+            if t:
+                d["result"] = {"R": t["R"], "why": t["why"], "exit": t["exit"]}
+            props.append(d)
+        mk = []
+        for sym, cx in LIVE["ctx"].items():
+            mk.append({"sym": sym, "fut": cx.fut[0], "ratio": cx.fut[1], "pt_usd": cx.fut[2],
+                       "price": round(cx.last_price, 2) if cx.last_price else None,
+                       "now": [{"strat": tr.st.name, "state": tr.describe()} for tr in cx.traders],
+                       "track": _TRACK["v"].get(sym, [])})
+    picks = [t for t in trades if APPROVALS.get(tkey(t), {}).get("a") == "allow"]
+    return {"props": props, "markets": mk, "risk": DESK_RISK, "decide_min": DECIDE_MIN, "bot_risk": RISK_DOLLARS,
+            "picks": {"n": len(picks), "w": sum(t["pnl"] > 0 for t in picks),
+                      "usd": round(sum(t["pnl"] / RISK_DOLLARS * DESK_RISK for t in picks), 2)},
+            "status": STATUS}
+
 # ============================ nightly full-data check ============================
 FULL_FILE = os.path.join(DATA, "lab_fulldata.json")
 FULL = {}                     # date -> list of trades the bot makes on that day's full (SIP) data
@@ -1256,6 +1346,8 @@ ACCOUNTS = [
     {"id": "D", "name": "New: sweep_pd on all 7 markets, only with the 20-day trend (TJR rule) · LucidPro · $250/trade",
      "match": lambda t: t["strat"] == "sweep_pd" and (t.get("trend", 0) == 0 or (t["trend"] > 0) == (t["side"] == "LONG")),
      "sizing": "fixed", "risk": 250.0},
+    {"id": "G", "name": "YOUR PICKS: only the trades you tapped Allow on the Trade Desk · LucidPro · $250/trade",
+     "match": lambda t: APPROVALS.get(tkey(t), {}).get("a") == "allow", "sizing": "fixed", "risk": 250.0},
     {"id": "E", "name": "Combo: orb5 + orb15 + bb_mr on all 7 markets, every trade · LucidPro · $350/trade",
      "match": lambda t: t["strat"] in ("orb5", "orb15", "bb_mr"), "sizing": "fixed", "risk": 350.0},
     {"id": "F", "name": "Combo + trend filter: same as E, but orb15 only when the day is trending so far (trend score ≥ 0.5, ≤ 2 VWAP crosses)",
@@ -1503,6 +1595,14 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 d = {"error": f"{type(e).__name__}: {e}"}
             body, ctype = json.dumps(clean_json(d)).encode(), "application/json"
+        elif self.path.startswith("/api/desk"):
+            body, ctype = json.dumps(clean_json(desk_state())).encode(), "application/json"
+        elif self.path.startswith("/api/decide"):
+            q = dict(kv.split("=", 1) for kv in self.path.split("?", 1)[-1].split("&") if "=" in kv) if "?" in self.path else {}
+            from urllib.parse import unquote
+            body, ctype = json.dumps(decide(unquote(q.get("key", "")), q.get("a", ""))).encode(), "application/json"
+        elif self.path.startswith("/desk"):
+            body, ctype = DESK_PAGE.encode(), "text/html; charset=utf-8"
         elif self.path.startswith("/trades"):
             body, ctype = TRADES_PAGE.encode(), "text/html; charset=utf-8"
         elif self.path.startswith("/chart"):
@@ -1533,7 +1633,7 @@ h3{margin:0 0 8px;font-size:12px;color:var(--acc);font-weight:600;letter-spacing
 .tag{font-size:10px;padding:2px 6px;border-radius:4px;margin-left:6px}.tag.g{background:#14532d;color:#bbf7d0}.tag.r{background:#450a0a;color:#fecaca}
 canvas{width:100%;display:block;height:46px;margin-top:6px}
 </style></head><body><div class="wrap">
-<div class="p"><h3>STRATEGY LAB · <span id="pl"></span> · PAPER</h3><a href="/chart" style="display:inline-block;margin:4px 0 8px;padding:10px 14px;border-radius:8px;background:#5eead4;color:#07090d;font-weight:700;text-decoration:none">Open live chart</a><div id="st" class="mute"></div><div id="er" class="warn"></div></div>
+<div class="p"><h3>STRATEGY LAB · <span id="pl"></span> · PAPER</h3><a href="/desk" style="display:inline-block;margin:4px 6px 8px 0;padding:10px 14px;border-radius:8px;background:#22c55e;color:#07090d;font-weight:700;text-decoration:none">Trade Desk · allow / deny</a><a href="/chart" style="display:inline-block;margin:4px 0 8px;padding:10px 14px;border-radius:8px;background:#5eead4;color:#07090d;font-weight:700;text-decoration:none">Open live chart</a><div id="st" class="mute"></div><div id="er" class="warn"></div></div>
 <div class="p" id="orbp"><h3>BOT CORE</h3><canvas id="orb" style="width:100%;height:320px;display:block"></canvas><div id="orbcap" class="mute" style="text-align:center;min-height:1.4em;font-size:13px"></div></div>
 <div class="p"><h3>RIGHT NOW</h3><div id="nw"></div></div>
 <div class="p"><h3>BACKTEST LEADERBOARD · <span id="bp"></span></h3>
@@ -1866,6 +1966,85 @@ async function load(){try{D=await (await fetch('/api/chart?sym='+encodeURICompon
 load();setInterval(load,15000);addEventListener('resize',draw);
 }
 </script></body></html>"""
+
+DESK_PAGE = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Trade Desk</title>
+<style>
+:root{--bg:#07090d;--panel:#0d1117;--line:#1c2430;--ink:#d7e2ee;--mute:#6f7f93;--up:#22c55e;--dn:#ef4444;--acc:#5eead4;--warn:#facc15}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 ui-monospace,Consolas,monospace}
+.wrap{max-width:720px;margin:auto;padding:12px}
+.p{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:12px}
+h3{margin:0 0 8px;font-size:12px;color:var(--acc);letter-spacing:.04em}
+a{color:var(--acc)}.mute{color:var(--mute)}.up{color:var(--up)}.dn{color:var(--dn)}
+.tabs{display:flex;gap:6px;overflow-x:auto;margin-bottom:10px}.tabs button{flex:0 0 auto;background:#0a0e14;color:var(--ink);border:1px solid var(--line);border-radius:999px;padding:8px 14px;font:inherit}
+.tabs button.on{background:var(--acc);color:#07090d;border-color:var(--acc);font-weight:700}
+.prop{border:2px solid var(--line);border-radius:12px;padding:12px;margin:10px 0;background:#0a0e14}
+.prop.pending{border-color:var(--warn);box-shadow:0 0 18px rgba(250,204,21,.25)}
+.big{font-size:18px;font-weight:700}.lv{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:10px 0}
+.lv div{background:#0d1117;border-radius:8px;padding:8px;font-size:11px;color:var(--mute)}.lv b{display:block;font-size:15px;color:var(--ink)}
+.btns{display:grid;grid-template-columns:1fr 1fr;gap:8px}.btns button{padding:14px;border:0;border-radius:10px;font:700 16px ui-monospace,monospace}
+.al{background:var(--up);color:#062}.dn2{background:#3b0d0d;color:#fecaca}
+table{width:100%;border-collapse:collapse;font-size:12px}td{padding:5px 3px;border-bottom:1px solid var(--line);text-align:right}td:first-child{text-align:left}
+input{background:#0a0e14;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit;width:9em}
+.pill{font-size:11px;padding:2px 8px;border-radius:999px;background:#1c2430}
+</style></head><body><div class="wrap">
+<div class="p"><h3>TRADE DESK</h3><div class="mute" style="font-size:12px">The bot watches every market live. When one of its strategies takes a trade, it shows up here.
+Tap <b class="up">ALLOW</b> to put it in your picks account (G), or <b class="dn">DENY</b> to skip it. You have <span id="dm">3</span> minutes. These are paper trades: no real money moves.
+<br><a href="/">← back to the lab</a></div>
+<div id="pk" style="margin-top:8px"></div></div>
+<div class="p"><h3>WAITING FOR YOUR CALL</h3><div id="pend" class="mute">Nothing right now. Keep this page open; it beeps when a trade shows up.</div></div>
+<div class="p"><h3>MARKETS</h3><div class="tabs" id="tabs"></div><div id="mk"></div></div>
+<div class="p"><h3>TODAY'S CALLS</h3><div id="hist" class="mute">None yet.</div></div>
+<button id="snd" style="position:fixed;right:10px;bottom:10px;background:#0b1118;color:#8aa0b4;border:1px solid #1c2430;border-radius:10px;padding:8px 12px;font:12px ui-monospace,monospace">sound: off</button>
+<script>
+{
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let D=null,sym=null,seen=new Set(),first=true,sound=false,AC=null;
+const store={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}}};
+const NAMES={QQQ:'Nasdaq (MNQ)',GLD:'Gold (MGC)',USO:'Oil (MCL)',SPY:'S&P (MES)',IWM:'Russell (M2K)',DIA:'Dow (MYM)',SLV:'Silver (SIL)'};
+const ORDER=['GLD','USO','QQQ','SPY','IWM','DIA','SLV'];
+$('snd').onclick=()=>{sound=!sound;$('snd').textContent='sound: '+(sound?'on':'off');if(sound)beep()};
+function beep(){if(!sound)return;try{AC=AC||new (window.AudioContext||window.webkitAudioContext)();[0,180,360].forEach(d=>setTimeout(()=>{const o=AC.createOscillator(),g=AC.createGain();o.frequency.value=880;g.gain.setValueAtTime(.15,AC.currentTime);g.gain.exponentialRampToValueAtTime(.001,AC.currentTime+.15);o.connect(g).connect(AC.destination);o.start();o.stop(AC.currentTime+.15)},d))}catch(e){};try{navigator.vibrate&&navigator.vibrate([200,100,200])}catch(e){}}
+function ratio(m){const c=parseFloat(store.get('cal_'+m.sym));return c&&m.price?c/m.price:m.ratio}
+const mkOf=s=>(D.markets||[]).find(m=>m.sym===s);
+function fx(m,v){if(v==null)return '–';const r=ratio(m);const x=v*r;return x>=1000?x.toFixed(1):x>=100?x.toFixed(2):x.toFixed(3)}
+function rec(p){const m=mkOf(p.sym);const tr=m&&(m.track||[]).find(x=>x.strat===p.strat);if(!tr)return '';const y=tr.year,a=tr.all;
+ return `${esc(p.strat)} on ${esc(NAMES[p.sym]||p.sym)}: this year ${y.n?`${y.win}% wins, ${y.R>=0?'+':''}${y.R}R avg (${y.n} trades)`:'no trades'} · 2 yrs ${a.R>=0?'+':''}${a.R}R avg (${a.n})`}
+function card(p){const m=mkOf(p.sym)||{ratio:p.ratio,price:null,sym:p.sym};const r=ratio(m);
+ const riskPts=Math.abs(p.entry-p.stop)*r,tgtPts=p.target!=null?Math.abs(p.target-p.entry)*r:null;
+ const mic=Math.max(1,Math.min(40,Math.floor(D.risk/(riskPts*p.pt_usd))));
+ const st=p.status,res=p.result;
+ return `<div class="prop ${st}"><div class="big"><span class="${p.side==='LONG'?'up':'dn'}">${p.side==='LONG'?'▲ BUY':'▼ SELL'}</span> ${esc(p.fut)} · ${esc(p.strat)}</div>
+ <div class="mute" style="font-size:12px">${esc(NAMES[p.sym]||p.sym)} · ${new Date(p.seen*1000).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'})}${p.src?' · '+esc(p.src):''}${p.eff!=null?` · day so far: trend ${p.eff}, ${p.cross} VWAP crosses`:''}</div>
+ <div class="lv"><div>entry ≈<b>${fx(m,p.entry)}</b></div><div>stop<b class="dn">${riskPts.toFixed(riskPts<10?2:1)} pts</b>≈ ${fx(m,p.stop)}</div><div>target<b class="up">${tgtPts!=null?tgtPts.toFixed(tgtPts<10?2:1)+' pts':'day end'}</b>${p.target!=null?'≈ '+fx(m,p.target):''}</div></div>
+ <div class="mute" style="font-size:12px;margin-bottom:8px">${mic} micro${mic>1?'s':''} ≈ $${D.risk} risk · ${rec(p)}</div>
+ ${st==='pending'?`<div class="btns"><button class="al" data-k="${esc(p.key)}" data-a="allow">ALLOW (${Math.floor(p.left/60)}:${String(p.left%60).padStart(2,'0')})</button><button class="dn2" data-k="${esc(p.key)}" data-a="deny">DENY</button></div>`
+ :`<span class="pill">${st==='allow'?'✅ allowed':st==='deny'?'⛔ denied':'⌛ missed'}</span>${res?` <span class="${res.R>0?'up':'dn'}">result ${res.R>=0?'+':''}${res.R}R (${esc(res.why)})</span>`:' <span class="mute">trade still open</span>'}`}</div>`}
+function markets(){const L=(D.markets||[]).slice().sort((a,b)=>ORDER.indexOf(a.sym)-ORDER.indexOf(b.sym));if(!sym&&L.length)sym=L[0].sym;
+ $('tabs').innerHTML=L.map(m=>`<button class="${m.sym===sym?'on':''}" data-s="${m.sym}">${esc((NAMES[m.sym]||m.sym).split(' (')[0])}</button>`).join('');
+ const m=L.find(x=>x.sym===sym);if(!m){$('mk').innerHTML='Live data loading...';return}
+ const best=(m.track||[]).slice(0,6);
+ $('mk').innerHTML=`<div class="big">${esc(NAMES[m.sym]||m.sym)} ≈ ${fx(m,m.price)}</div><div class="mute" style="font-size:12px">bot reads ${esc(m.sym)} @ ${m.price??'–'} and converts. To match your chart exactly, type your chart's price:
+ <input id="cal" inputmode="decimal" placeholder="${fx(m,m.price)}" value="${esc(store.get('cal_'+m.sym)||'')}"> <button id="calb">set</button> <button id="calx">reset</button></div>
+ <h3 style="margin-top:12px">BEST STRATEGIES ON THIS MARKET (backtest, this year first)</h3>
+ <table><tr class="mute"><td>strategy</td><td>this yr trades</td><td>win%</td><td>avg R</td><td>2-yr avg R</td></tr>${best.map((t,i)=>`<tr><td>${i===0?'⭐ ':''}${esc(t.strat)}</td><td>${t.year.n}</td><td>${t.year.win??'–'}%</td><td class="${(t.year.R||0)>=0?'up':'dn'}">${t.year.R??'–'}</td><td class="${t.all.R>=0?'up':'dn'}">${t.all.R}</td></tr>`).join('')}</table>
+ <h3 style="margin-top:12px">RIGHT NOW</h3>${m.now.map(n=>`<div style="font-size:12px"><b>${esc(n.strat)}</b> <span class="${/IN TRADE/.test(n.state)?'warn':/armed|waiting/.test(n.state)?'up':'mute'}">${esc(n.state)}</span></div>`).join('')}`;
+ $('calb').onclick=()=>{const v=parseFloat($('cal').value);if(v>0){store.set('cal_'+m.sym,v);render()}};$('calx').onclick=()=>{store.set('cal_'+m.sym,'');render()}}
+function render(){if(!D)return;$('dm').textContent=D.decide_min;
+ const pk=D.picks;$('pk').innerHTML=`Your picks so far: <b>${pk.n}</b> trades · ${pk.w}W-${pk.n-pk.w}L · <b class="${pk.usd>=0?'up':'dn'}">${pk.usd>=0?'+':'−'}$${Math.abs(pk.usd).toFixed(0)}</b> at $${D.risk}/trade (account G on the lab page)`;
+ const P=D.props.filter(p=>p.status==='pending'),H=D.props.filter(p=>p.status!=='pending');
+ $('pend').innerHTML=P.length?P.map(card).join(''):'<span class="mute">Nothing right now. Keep this page open; it beeps when a trade shows up.</span>';
+ $('hist').innerHTML=H.length?H.map(card).join(''):'None yet.';
+ markets()}
+document.addEventListener('click',async e=>{const b=e.target.closest('button[data-k]');if(b){b.disabled=true;
+ try{const r=await (await fetch('/api/decide?key='+encodeURIComponent(b.dataset.k)+'&a='+b.dataset.a,{cache:'no-store'})).json();if(r.error)alert(r.error)}catch(x){alert('Bot not reachable')}poll();return}
+ const t=e.target.closest('button[data-s]');if(t){sym=t.dataset.s;render()}});
+async function poll(){try{D=await (await fetch('/api/desk',{cache:'no-store'})).json();
+ const P=D.props.filter(p=>p.status==='pending');let fresh=false;P.forEach(p=>{if(!seen.has(p.key)){seen.add(p.key);if(!first)fresh=true}});first=false;if(fresh)beep();render()}catch(e){$('pend').textContent='Bot not reachable. Is the service running?'}}
+poll();setInterval(poll,5000);
+}
+</script></div></body></html>"""
 
 
 if __name__ == "__main__":
