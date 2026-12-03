@@ -1,0 +1,27 @@
+# bb_mr (Bollinger fade): longs vs shorts, live paper trades and the 2-year backtest, by market.
+import json, os, sys
+sys.path.insert(0, "/opt/kalshi"); sys.path.insert(0, ".")
+import smc_bot as m
+RISK = 250.0
+def show(label, X):
+    for side in ("LONG", "SHORT"):
+        L = [t for t in X if t["side"] == side]
+        if L:
+            print(f"  {label:5} {side:5} n={len(L):5} win={sum(t['pnl'] > 0 for t in L)/len(L)*100:3.0f}%  "
+                  f"avg={sum(t['pnl'] for t in L)/RISK/len(L):+.3f}R  total=${sum(t['pnl'] for t in L):+,.0f}")
+live = [t for t in json.load(open("data/lab_live_trades.json")) if t["strat"] == "bb_mr"]
+print("LIVE paper trades:"); show("live", live)
+m.RISK_DOLLARS = RISK; m.STRATS = ["bb_mr"]; T = []
+print("BACKTEST by market:", flush=True)
+for s in ["QQQ", "GLD", "USO", "SPY", "IWM", "DIA", "SLV"]:
+    if not os.path.exists(f"data/bars2_{s}.json"):
+        continue
+    B = json.load(open(f"data/bars2_{s}.json")); cx = m.Ctx(s, record=False)
+    for b in B:
+        cx.process(b)
+    X = [t for tr in cx.traders for t in tr.trades]; T += X; show(s, X); del B
+    print("", flush=True)
+days = sorted({t["date"] for t in T}); mid = days[len(days) // 2] if days else ""
+print("BACKTEST all markets:"); show("all", T)
+print(f"first half (before {mid}):"); show("1st", [t for t in T if t["date"] < mid])
+print("second half:"); show("2nd", [t for t in T if t["date"] >= mid])
