@@ -906,7 +906,8 @@ def trade_stats(trades, days=None):
         mdd = max(mdd, peak - cum)
     gw = sum(t["pnl"] for t in trades if t["pnl"] > 0)
     gl = -sum(t["pnl"] for t in trades if t["pnl"] < 0)
-    out = {"n": len(rs), "win_rate": wins / len(rs), "avg_R": sum(rs) / len(rs), "pnl": cum, "max_dd": mdd,
+    out = {"n": len(rs), "wins": wins, "losses": sum(1 for r in rs if r < -0.05),
+           "win_rate": wins / len(rs), "avg_R": sum(rs) / len(rs), "pnl": cum, "max_dd": mdd,
            "pf": gw / gl if gl else None, "curve": curve[:: max(1, len(curve) // 300)] + [curve[-1]]}
     if days:
         mid = days[len(days) // 2]
@@ -1406,8 +1407,8 @@ function render(){const s=S,P=s.plan;
    <canvas data-i="${i}"></canvas></div>`}).join('');
   document.querySelectorAll('canvas[data-i]').forEach(c=>spark(c,B.board[+c.dataset.i].stats.curve));}
  else $('bd').innerHTML=`<span class="mute">${esc(s.status.backtest)}</span>`;
- $('lv').innerHTML='<tr class="mute"><td>strategy</td><td>trades</td><td>win</td><td>avg</td><td>$</td><td>filtered</td><td>Lucid paper</td></tr>'+s.live.map(r=>{const a=r.stats,A=r.acct;
-  return `<tr><td>${esc(r.strat)}</td><td>${a.n}</td><td>${a.n?pct(a.win_rate):'–'}</td><td class="${cls(a.avg_R)}">${a.n?rr(a.avg_R):'–'}</td><td class="${cls(a.pnl)}">${a.n?usd(a.pnl):'–'}</td><td class="${cls(r.filtered.avg_R)}">${r.filtered.n?rr(r.filtered.avg_R)+' ('+r.filtered.n+')':'–'}</td><td>${A?esc(A.result)+' '+usd(A.bal):'–'}</td></tr>`}).join('');
+ $('lv').innerHTML='<tr class="mute"><td>strategy</td><td>trades</td><td>won</td><td>lost</td><td>win</td><td>avg</td><td>$</td><td>filtered</td><td>Lucid paper</td></tr>'+s.live.map(r=>{const a=r.stats,A=r.acct;
+  return `<tr><td>${esc(r.strat)}</td><td>${a.n}</td><td class="up">${a.n?(a.wins??'–'):'–'}</td><td class="dn">${a.n?(a.losses??'–'):'–'}</td><td>${a.n?pct(a.win_rate):'–'}</td><td class="${cls(a.avg_R)}">${a.n?rr(a.avg_R):'–'}</td><td class="${cls(a.pnl)}">${a.n?usd(a.pnl):'–'}</td><td class="${cls(r.filtered.avg_R)}">${r.filtered.n?rr(r.filtered.avg_R)+' ('+r.filtered.n+')':'–'}</td><td>${A?esc(A.result)+' '+usd(A.bal):'–'}</td></tr>`}).join('');
  $('lt').innerHTML=s.recent.length?'<tr class="mute"><td>exit (ET)</td><td>strategy</td><td>ETF</td><td>side</td><td>entry</td><td>exit</td><td>R</td><td>$</td></tr>'+s.recent.map(t=>`<tr><td>${tm(t.t_exit)}</td><td>${esc(t.strat)}</td><td>${esc(t.sym)}</td><td class="${t.side==='LONG'?'up':'dn'}">${t.side}</td><td>${t.entry}</td><td>${t.exit}</td><td class="${cls(t.R)}">${rr(t.R)}</td><td class="${cls(t.pnl)}">${usd(t.pnl)}</td></tr>`).join(''):'<tr><td class="mute">No live paper trades yet</td></tr>';}
 function accounts(A){if(!A)return;
  $('ac').innerHTML=A.map(a=>{const c=a.current;
