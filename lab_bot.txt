@@ -147,6 +147,21 @@ def load_history(sym):
 
 
 # ============================ shared market context ============================
+def day_shape(cx, n):
+    """The day so far, using only bars that closed before bar n: trend score (move from the open ÷ range,
+    1 = straight line, 0 = round trip) and how many times price crossed VWAP."""
+    if n < 1:
+        return None, None
+    o0 = abs(cx.o[0]); hi = max(abs(x) for x in cx.h[:n]); lo = min(abs(x) for x in cx.l[:n])
+    eff = round(abs(abs(cx.c[n - 1]) - o0) / (hi - lo), 3) if hi > lo else 0.0
+    cross, side = 0, None
+    for i in range(n):
+        sd = abs(cx.c[i]) > abs(cx.vwap[i])
+        if side is not None and sd != side:
+            cross += 1
+        side = sd
+    return eff, cross
+
 class Ctx:
     """Per-symbol market state shared by all strategies. Prices can be read 'mirrored':
     side +1 = as-is, side -1 = negated, so short logic is the long logic on flipped prices."""
@@ -386,7 +401,8 @@ class Trader:
             rng / price * 100)]                                        # today's range so far %
         f.update(sym=cx.sym, hour=datetime.fromtimestamp(cx.t[n], ET).strftime("%H:00"),
                  with_gap="flat gap" if abs(g) < 0.15 else ("with gap" if (g > 0) == (q["s"] > 0) else "against gap"))
-        self.pos = dict(q, micros=micros, t_fill=cx.t[n], be_done=False, f=f, scale=bool(SCALE_OUT), half=False)
+        eff, cross = day_shape(cx, n)
+        self.pos = dict(q, micros=micros, t_fill=cx.t[n], be_done=False, f=f, scale=bool(SCALE_OUT), half=False, eff=eff, cross=cross)
         if not market and cx.L(n, q["s"]) <= q["stop"]:
             self.close(q["stop"], "stop", cx.t[n])
 
@@ -408,6 +424,7 @@ class Trader:
               "entry": round(p["entry"] * s, 3), "stop0": round((p["entry"] - p["risk"]) * s, 3),
               "trend": (0 if len(cx.closes) < 20 else (1 if cx.closes[-1] > sum(cx.closes[-20:]) / 20 else -1)),
               "target0": round(p["target"] * s, 3) if p.get("target") is not None else None,
+              "eff": p.get("eff"), "cross": p.get("cross"),
               "exit": round(px_m * s, 3), "why": why, "R": round(r, 3), "micros": p["micros"], "pnl": round(pnl, 2), "f": p.get("f", {})}
         self.trades.append(tr)
         if cx.record:
@@ -1235,6 +1252,11 @@ ACCOUNTS = [
     {"id": "D", "name": "New: sweep_pd on all 7 markets, only with the 20-day trend (TJR rule) · LucidPro · $250/trade",
      "match": lambda t: t["strat"] == "sweep_pd" and (t.get("trend", 0) == 0 or (t["trend"] > 0) == (t["side"] == "LONG")),
      "sizing": "fixed", "risk": 250.0},
+    {"id": "E", "name": "Combo: orb5 + orb15 + bb_mr on all 7 markets, every trade · LucidPro · $350/trade",
+     "match": lambda t: t["strat"] in ("orb5", "orb15", "bb_mr"), "sizing": "fixed", "risk": 350.0},
+    {"id": "F", "name": "Combo + trend filter: same as E, but orb15 only when the day is trending so far (trend score ≥ 0.5, ≤ 2 VWAP crosses)",
+     "match": lambda t: t["strat"] in ("orb5", "bb_mr") or (t["strat"] == "orb15" and t.get("eff") is not None and t["eff"] >= 0.5 and t["cross"] <= 2),
+     "sizing": "fixed", "risk": 350.0},
 ]
 
 def run_account(acct, trades):

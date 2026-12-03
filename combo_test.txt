@@ -1,0 +1,109 @@
+# Combo test with REAL LucidPro limits: orb5 + orb15 + bb_mr on all 7 markets, full data, 2025 + 2026.
+# Earlier tests let every trade happen. Here trades overlap like they really would across markets,
+# and Lucid's 40-micro cap applies to ALL open positions combined:
+#   "skip"   = if a new trade would push you over 40 micros, don't take it
+#   "shrink" = take it with whatever micros are left (skip if none left)
+# Also tested: the orb15 trend filter (trend score >= 0.5, <= 2 VWAP crosses, measured before entry).
+# $3,000 target · $2,000 trailing on end-of-day balance (locks at +$100) · $1,200 daily loss (soft, closed trades).
+import json, os, sys, random
+sys.path.insert(0, "/opt/kalshi"); sys.path.insert(0, ".")
+import smc_bot as m
+MK = [s for s in ["QQQ", "GLD", "USO", "SPY", "IWM", "DIA", "SLV"] if os.path.exists(f"data/bars2_{s}.json")]
+STR = ["orb5", "orb15", "bb_mr"]
+CAP = 40
+
+def shape(D):
+    if not D: return None, None
+    op, hi, lo = D[0][1], max(b[2] for b in D), min(b[3] for b in D)
+    eff = abs(D[-1][4] - op) / (hi - lo) if hi > lo else 0.0
+    pv = vv = 0.0; side = None; cross = 0
+    for b in D:
+        tp = (b[2] + b[3] + b[4]) / 3; v = b[5] or 1
+        pv += tp * v; vv += v
+        sd = b[4] > pv / vv
+        if side is not None and sd != side: cross += 1
+        side = sd
+    return eff, cross
+
+def trades_at(risk):
+    path = f"data/trades_combo_{int(risk)}.json"
+    if os.path.exists(path):
+        return json.load(open(path))
+    print(f"Running the bot's code at ${risk:.0f} risk on 2 years of full data...", flush=True)
+    m.RISK_DOLLARS = risk; m.STRATS = STR; T = []
+    for s in MK:
+        B = json.load(open(f"data/bars2_{s}.json"))
+        cx = m.Ctx(s, record=False)
+        for b in B:
+            cx.process(b)
+        byday = {}
+        for b in B:
+            if m.RTH_A <= m.et_min(b[0]) < m.RTH_B:
+                byday.setdefault(m.et_date(b[0]), []).append(b)
+        for tr in cx.traders:
+            for t in tr.trades:
+                eff, cross = shape([b for b in byday.get(t["date"], []) if b[0] + 60 <= t["t_fill"]])
+                T.append({"strat": t["strat"], "sym": s, "date": t["date"], "t_fill": t["t_fill"], "t_exit": t["t_exit"],
+                          "R": t["R"], "pnl": t["pnl"], "micros": t["micros"], "eff": eff, "cross": cross})
+        del B, byday
+        print(f"  {s} done", flush=True)
+    json.dump(T, open(path, "w"))
+    return T
+
+def day_result(trades, mode):
+    """Play one day: trades in fill order, open positions overlap, 40-micro cap on all open, $1,200 daily stop."""
+    T = sorted(trades, key=lambda t: (t["t_fill"], t["sym"]))
+    open_, closed, taken, skipped, shrunk, peak_mic = [], 0.0, 0, 0, 0, 0
+    for t in T:
+        for o in [o for o in open_ if o[0]["t_exit"] <= t["t_fill"]]:
+            open_.remove(o); closed += o[1]
+        if closed <= -1200:
+            skipped += 1; continue
+        used = sum(o[2] for o in open_)
+        mic = t["micros"]
+        if mode != "no cap" and used + mic > CAP:
+            if mode == "skip" or CAP - used < 1:
+                skipped += 1; continue
+            mic = CAP - used; shrunk += 1
+        open_.append((t, t["pnl"] * mic / t["micros"], mic))
+        taken += 1; peak_mic = max(peak_mic, used + mic)
+    closed += sum(o[1] for o in open_)
+    return max(closed, -1200.0), taken, skipped, shrunk, peak_mic
+
+def evaluate(daily):
+    eq = peak = 0.0
+    for d in daily:
+        eq += d
+        if eq >= 3000: return "pass"
+        peak = max(peak, eq)
+        if eq <= min(peak - 2000, 100): return "blow"
+    return "open"
+
+random.seed(9)
+print(f"\n{'setup':30} {'risk':>5} {'cap':>7} {'year':>4} {'taken':>6} {'skip':>5} {'shrnk':>5} {'max mic':>7} {'year $':>9} {'worst drop':>10}  pass/blow  real-order")
+for risk in (250.0, 350.0):
+    T = trades_at(risk)
+    for name, keep in (("orb5 + orb15 + bb_mr", lambda t: True),
+                       ("same + orb15 trend filter", lambda t: t["strat"] != "orb15" or (t["eff"] is not None and t["eff"] >= 0.5 and t["cross"] <= 2))):
+        L = [t for t in T if keep(t)]
+        for mode in ("no cap", "skip", "shrink"):
+            for y in ("2025", "2026"):
+                days = sorted({t["date"] for t in T if t["date"].startswith(y)})
+                by = {}
+                for t in L:
+                    if t["date"].startswith(y): by.setdefault(t["date"], []).append(t)
+                res = [day_result(by.get(d, []), mode) for d in days]
+                if not res:
+                    print(f"{name:30} ${risk:4.0f} {mode:>7} {y}   no data"); continue
+                daily = [r[0] for r in res]
+                eq = pk = dd = 0.0
+                for x in daily:
+                    eq += x; pk = max(pk, eq); dd = max(dd, pk - eq)
+                R = [evaluate(random.sample(daily, len(daily))) for _ in range(1500)]
+                S = [evaluate(daily[i:]) for i in range(len(daily))]
+                print(f"{name:30} ${risk:4.0f} {mode:>7} {y} {sum(r[1] for r in res):6} {sum(r[2] for r in res):5} {sum(r[3] for r in res):5} {max(r[4] for r in res):7} "
+                      f"{sum(daily):+9.0f} {-dd:+10.0f}  {R.count('pass')/len(R)*100:3.0f}%/{R.count('blow')/len(R)*100:3.0f}%  {S.count('pass')/len(S)*100:3.0f}%/{S.count('blow')/len(S)*100:3.0f}%", flush=True)
+        print()
+print("taken/skip/shrnk = trades taken, skipped (cap or daily stop), and taken smaller because of the 40-micro cap.")
+print("max mic = most micros open at once that year. 'no cap' is what earlier tests assumed.")
+print("Worth paying for an eval only if pass clearly beats blow in BOTH columns in BOTH years with the cap on.")
