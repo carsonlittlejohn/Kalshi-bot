@@ -1,0 +1,60 @@
+# Smaller size during losing streaks: keep EVERY trade (so the big winners stay), but shrink size when things go badly.
+# Uses the trades aplus_test.py already made (bot's own code, full SIP data). Scored on 2026 with LucidPro 50K:
+# $3,000 target, $2,000 trailing on end-of-day balance (locks at +$100), $1,200 daily loss (soft).
+# Size decisions use only trades that had already closed before the new trade was entered (no peeking).
+import json, random
+T = [t for t in json.load(open("data/trades_aplus.json")) if t["date"] >= "2026-01-01"]
+BASE = 250.0
+DAYS = sorted({t["date"] for t in T})
+
+SCHEMES = {
+    "flat (every trade full size)": (None, False),
+    "half size after 2 losses in a row": (2, False),
+    "half size after 3 losses in a row": (3, False),
+    "half size after 4 losses in a row": (4, False),
+    "size follows room to max loss": (None, True),
+    "room + half after 3 losses": (3, True),
+}
+
+def run(day_lists, risk, scheme, target=True):
+    """Play an account through days in the given order. Returns (result, total $, days used, worst drop)."""
+    n_l, cushion = SCHEMES[scheme]
+    eq = peak = 0.0; streak = 0; worst = 0.0
+    for i, trades in enumerate(day_lists, 1):
+        floor = min(peak - 2000, 100.0)
+        room = eq - floor
+        day, open_, closed_pnl = 0.0, [], 0.0
+        for t in sorted(trades, key=lambda t: t["t_fill"]):
+            for o in [o for o in open_ if o[0]["t_exit"] <= t["t_fill"]]:   # close what finished first
+                open_.remove(o); closed_pnl += o[1]; streak = streak + 1 if o[1] < 0 else 0
+            if closed_pnl <= -1200:
+                continue
+            k = 1.0
+            if n_l and streak >= n_l: k *= 0.5
+            if cushion: k *= max(0.25, min(1.0, room / 2000))
+            open_.append((t, t["pnl"] * risk / BASE * k))
+        for o in open_:
+            closed_pnl += o[1]; streak = streak + 1 if o[1] < 0 else 0
+        day = max(closed_pnl, -1200.0)
+        eq += day
+        if target and eq >= 3000: return "pass", eq, i, worst
+        peak = max(peak, eq); worst = max(worst, peak - eq)
+        if target and eq <= min(peak - 2000, 100): return "blow", eq, i, worst
+    return "open", eq, len(day_lists), worst
+
+random.seed(5)
+for name, ss in {"bb_mr": ["bb_mr"], "orb15 + bb_mr": ["orb15", "bb_mr"]}.items():
+    by = [[t for t in T if t["date"] == d and t["strat"] in ss] for d in DAYS]
+    big = sum(1 for L in by for t in L if t["R"] >= 5)
+    print(f"\n{name} · 2026 · {sum(map(len, by))} trades ({big} big winners of +5R or more)")
+    print(f"{'sizing':34} {'risk':>5} {'2026 $':>8} {'worst drop':>10}  {'pass':>5} {'blow':>5}  real-order pass/blow  {'avg days to pass':>16}")
+    for risk in (350, 500):
+        for sc in SCHEMES:
+            _, tot, _, worst = run(by, risk, sc, target=False)      # full year, no target
+            R = [run(random.sample(by, len(by)), risk, sc) for _ in range(2000)]
+            S = [run(by[i:], risk, sc) for i in range(len(by))]
+            pdays = [r[2] for r in R if r[0] == "pass"]
+            print(f"{sc:34} ${risk:4} {tot:+8.0f} {-worst:+10.0f}  {sum(r[0]=='pass' for r in R)/len(R)*100:4.0f}% {sum(r[0]=='blow' for r in R)/len(R)*100:4.0f}%   "
+                  f"{sum(r[0]=='pass' for r in S)/len(S)*100:5.0f}% / {sum(r[0]=='blow' for r in S)/len(S)*100:3.0f}%       {(sum(pdays)/len(pdays) if pdays else 0):8.0f}", flush=True)
+print("\npass/blow = 2,000 reshuffled orders of 2026's days. real-order = starting an eval on each 2026 day.")
+print("Real only if pass beats blow in BOTH columns, and the 2/3/4-loss versions agree (not just one).")
