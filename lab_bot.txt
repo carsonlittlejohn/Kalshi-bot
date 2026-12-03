@@ -53,6 +53,7 @@ SWEEP_RR       = env("SWEEP_RR", 2.0)          # sweep_pd target in R
 SWEEP_BE       = env("SWEEP_BE", 1)            # sweep_pd: 1 = move stop to break-even after break of structure
 ORB5_RR        = env("ORB5_RR", 10.0)          # orb5 target in R (else exits at day end)
 BB_K           = env("BB_K", 2.0)              # bb_mr band width in standard deviations
+BB_STOP_MULT   = env("BB_STOP_MULT", 1.0)      # bb_mr: stop distance x this (1 = live; 2 = twice as much room)
 TIME_STOP      = env("TIME_STOP", 0)           # minutes; close a trade that has not hit stop/target by then (0 = off)
 SCALE_OUT      = env("SCALE_OUT", 0)           # 1 = take half off at +1R and move the stop to break-even
 BE_AT_R        = env("BE_AT_R", 0.0)           # move the stop to entry once a trade has been this many R in profit (0 = off)
@@ -724,7 +725,9 @@ class BBRevert(Strategy):
             if c5 * s < band:
                 entry, target = cx.C(n, s), mu * s
                 if target > entry:
-                    return {"s": s, "kind": "market", "entry": entry, "stop": low_n(cx, s, n, 10) - self.buf(cx, n),
+                    stop = low_n(cx, s, n, 10) - self.buf(cx, n)
+                    stop = entry - (entry - stop) * BB_STOP_MULT
+                    return {"s": s, "kind": "market", "entry": entry, "stop": stop,
                             "target": target, "src": "outside Bollinger band, target the middle"}
         return None
 

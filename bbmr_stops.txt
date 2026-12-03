@@ -1,0 +1,46 @@
+# Does giving bb_mr's stop more room make it profitable? Stop set BEFORE the trade at 1x / 1.5x / 2x / 3x
+# the normal distance, sized so every trade still risks $250 (wider stop = fewer micros). 2 years, 7 markets,
+# fees + slippage included. Same report as the other deep tests.
+import json, os, sys, random
+sys.path.insert(0, "/opt/kalshi"); sys.path.insert(0, ".")
+import smc_bot as m
+if not hasattr(m, "BB_STOP_MULT"):
+    print("Install the newest lab_bot.txt first (it adds the stop-room setting)."); raise SystemExit
+RISK = 250.0
+MK = [s for s in ["QQQ", "GLD", "USO", "SPY", "IWM", "DIA", "SLV"] if os.path.exists(f"data/bars2_{s}.json")]
+def run(mult):
+    m.BB_STOP_MULT = mult; m.RISK_DOLLARS = RISK; m.STRATS = ["bb_mr"]; T = []
+    for s in MK:
+        B = json.load(open(f"data/bars2_{s}.json")); cx = m.Ctx(s, record=False)
+        for b in B:
+            cx.process(b)
+        T += [t for tr in cx.traders for t in tr.trades]; del B
+    return sorted(T, key=lambda t: t["t_exit"])
+random.seed(3)
+def lucid(P, runs=10000):
+    ps = bl = 0
+    for _ in range(runs):
+        eq = peak = 0.0
+        for _ in range(3000):
+            eq += random.choice(P); peak = max(peak, eq)
+            if eq >= 3000: ps += 1; break
+            if eq <= min(peak - 2000, 100): bl += 1; break
+    return ps / runs, bl / runs
+avg = lambda L: sum(t["pnl"] for t in L) / RISK / len(L) if L else float("nan")
+print(f"bb_mr on {', '.join(MK)} · $250 risk per trade\n", flush=True)
+for mult in (1.0, 1.5, 2.0, 3.0):
+    T = run(mult)
+    if not T:
+        print(f"stop x{mult}: no trades"); continue
+    days = sorted({t["date"] for t in T}); mid = days[len(days) // 2]; cut = days[int(len(days) * 0.7)]
+    W = [t["pnl"] for t in T if t["pnl"] > 0]; Ls = [t["pnl"] for t in T if t["pnl"] <= 0]
+    months = sorted({t["date"][:7] for t in T}); pm = sum(avg([t for t in T if t["date"][:7] == mm]) > 0 for mm in months)
+    ps, bl = lucid([t["pnl"] for t in T])
+    print(f"stop x{mult:<3}  trades={len(T):5}  win={len(W)/len(T)*100:3.0f}%  avg={avg(T):+.3f}R  "
+          f"1st half={avg([t for t in T if t['date'] < mid]):+.3f}R  2nd half={avg([t for t in T if t['date'] >= mid]):+.3f}R  "
+          f"exam={avg([t for t in T if t['date'] >= cut]):+.3f}R", flush=True)
+    print(f"           avg win ${sum(W)/max(1,len(W)):+.0f}  avg loss ${sum(Ls)/max(1,len(Ls)):+.0f}  "
+          f"total ${sum(t['pnl'] for t in T):+,.0f}  profitable months {pm}/{len(months)}  Lucid pass {ps*100:.0f}% / blow {bl*100:.0f}%\n", flush=True)
+print("x1 = the live rule. Wider stops are set before entry and sized down so each trade risks the same $250.")
+print("Trade counts can drop at wider stops: the bot skips any trade whose stop would be over 0.8% of price.")
+print("A wider stop only helps if avg R goes up in BOTH halves and the exam, and Lucid pass beats blow.")
