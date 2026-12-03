@@ -1,0 +1,116 @@
+# Day-type switch test on REAL data (full SIP bars, 2025 + 2026):
+#   orb5 / orb15 only on days that are TRENDING so far,  bb_mr only on days that are CHOPPY so far.
+# "So far" = measured from the open up to the minute BEFORE the trade (no peeking):
+#   trend score = how far price has moved from the open ÷ the day's range so far (1 = straight line, 0 = round trip)
+#   VWAP crosses = how many times price has crossed VWAP since the open (lots = chop)
+# The same rule settings are scored on 2025 and 2026 separately. A rule is real only if it helps in BOTH years
+# and its neighbors (nearby settings) help too. LucidPro 50K rules for the pass/blow columns. $350 risk.
+import json, os, sys, random
+sys.path.insert(0, "/opt/kalshi"); sys.path.insert(0, ".")
+import smc_bot as m
+RISK, BASE, CACHE = 350.0, 250.0, "data/trades_daytype.json"
+MK = [s for s in ["QQQ", "GLD", "USO", "SPY", "IWM", "DIA", "SLV"] if os.path.exists(f"data/bars2_{s}.json")]
+STR = ["orb5", "orb15", "bb_mr"]
+
+if os.path.exists(CACHE):
+    T = json.load(open(CACHE))
+else:
+    print("Running the bot's own code on 2 years of full data and measuring each trade's day so far...", flush=True)
+    m.RISK_DOLLARS = BASE; m.STRATS = STR; T = []
+    for s in MK:
+        B = json.load(open(f"data/bars2_{s}.json"))
+        cx = m.Ctx(s, record=False)
+        for b in B:
+            cx.process(b)
+        trades = [t for tr in cx.traders for t in tr.trades]
+        byday = {}
+        for b in B:
+            if m.RTH_A <= m.et_min(b[0]) < m.RTH_B:
+                byday.setdefault(m.et_date(b[0]), []).append(b)
+        for t in trades:
+            D = [b for b in byday.get(t["date"], []) if b[0] + 60 <= t["t_fill"]]   # bars fully closed before entry
+            if not D:
+                eff, cross = None, None
+            else:
+                op, hi, lo = D[0][1], max(b[2] for b in D), min(b[3] for b in D)
+                eff = abs(D[-1][4] - op) / (hi - lo) if hi > lo else 0.0
+                pv = vv = 0.0; side = None; cross = 0
+                for b in D:
+                    tp = (b[2] + b[3] + b[4]) / 3; v = b[5] or 1
+                    pv += tp * v; vv += v; vw = pv / vv
+                    sd = b[4] > vw
+                    if side is not None and sd != side: cross += 1
+                    side = sd
+            T.append({"strat": t["strat"], "sym": s, "date": t["date"], "t_fill": t["t_fill"], "t_exit": t["t_exit"],
+                      "R": t["R"], "pnl": t["pnl"], "eff": eff, "cross": cross})
+        del B, byday
+        print(f"  {s} done", flush=True)
+    json.dump(T, open(CACHE, "w"))
+print(f"{len(T)} trades", flush=True)
+
+def evaluate(daily):
+    eq = peak = 0.0
+    for d in daily:
+        eq += d
+        if eq >= 3000: return "pass"
+        peak = max(peak, eq)
+        if eq <= min(peak - 2000, 100): return "blow"
+    return "open"
+
+def score(L, year):
+    L = [t for t in L if t["date"].startswith(year)]
+    if not L: return None
+    days = sorted({t["date"] for t in T if t["date"].startswith(year)})
+    by = {}
+    for t in L: by.setdefault(t["date"], []).append(t["pnl"] * RISK / BASE)
+    daily = [max(sum(by.get(d, [])), -1200.0) for d in days]
+    random.seed(3)
+    R = [evaluate(random.sample(daily, len(daily))) for _ in range(1500)]
+    S = [evaluate(daily[i:]) for i in range(len(daily))]
+    h = len(days) // 2; first = set(days[:h])
+    a1 = [t["R"] for t in L if t["date"] in first]; a2 = [t["R"] for t in L if t["date"] not in first]
+    avg = lambda v: sum(v) / len(v) if v else 0.0
+    return (len(L), sum(t["pnl"] > 0 for t in L) / len(L) * 100, avg([t["R"] for t in L]), avg(a1), avg(a2),
+            sum(daily), R.count("pass") / len(R) * 100, R.count("blow") / len(R) * 100,
+            S.count("pass") / len(S) * 100, S.count("blow") / len(S) * 100)
+
+def show(label, L):
+    for y in ("2025", "2026"):
+        r = score(L, y)
+        if not r:
+            print(f"  {label[:40]:40} {y}   no trades"); continue
+        print(f"  {label[:40]:40} {y} {r[0]:6} {r[1]:4.0f}% {r[2]:+6.2f} {r[3]:+6.2f} {r[4]:+6.2f} {r[5]:+9.0f}  {r[6]:4.0f}%/{r[7]:3.0f}%  {r[8]:4.0f}%/{r[9]:3.0f}%", flush=True)
+
+hdr = f"  {'rule':40} {'year':4} {'trades':>6} {'win%':>5} {'avg R':>6} {'1st½':>6} {'2nd½':>6} {'year $':>9}  pass/blow  real-order"
+trend = lambda t, e, c: t["eff"] is not None and t["eff"] >= e and t["cross"] <= c
+chop = lambda t, e, c: t["eff"] is not None and (t["eff"] < e or t["cross"] > c)
+
+for st in ("orb5", "orb15"):
+    S_ = [t for t in T if t["strat"] == st]
+    print(f"\n{st} · only on TRENDING days so far\n" + hdr)
+    show("no rule (every trade)", S_)
+    for e in (0.3, 0.5, 0.7):
+        for c in (2, 99):
+            show(f"trend score ≥ {e}" + (f", VWAP crosses ≤ {c}" if c < 99 else ""), [t for t in S_ if trend(t, e, c)])
+
+B_ = [t for t in T if t["strat"] == "bb_mr"]
+print("\nbb_mr · only on CHOPPY days so far\n" + hdr)
+show("no rule (every trade)", B_)
+for e in (0.3, 0.5, 0.7):
+    show(f"trend score < {e}", [t for t in B_ if t["eff"] is not None and t["eff"] < e])
+for c in (3, 5, 8):
+    show(f"VWAP crosses > {c}", [t for t in B_ if t["cross"] is not None and t["cross"] > c])
+
+print("\nTHE SWITCH · orb15 + bb_mr together\n" + hdr)
+O_ = [t for t in T if t["strat"] == "orb15"]
+show("no switch (both take every trade)", O_ + B_)
+for e in (0.3, 0.5, 0.7):
+    show(f"switch at trend score {e}", [t for t in O_ if trend(t, e, 99)] + [t for t in B_ if t["eff"] is not None and t["eff"] < e])
+print("\nTHE SWITCH · orb5 + orb15 + bb_mr together\n" + hdr)
+F_ = [t for t in T if t["strat"] == "orb5"]
+show("no switch", F_ + O_ + B_)
+for e in (0.3, 0.5, 0.7):
+    show(f"switch at trend score {e}", [t for t in F_ + O_ if trend(t, e, 99)] + [t for t in B_ if t["eff"] is not None and t["eff"] < e])
+
+print("\npass/blow = 1,500 reshuffled orders of that year's days · real-order = starting an eval on each day of that year.")
+print("Real only if: better than 'no rule' in BOTH 2025 and 2026, both halves positive, and nearby settings agree.")
