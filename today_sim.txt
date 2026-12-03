@@ -1,0 +1,96 @@
+# Today's simulation: the bot trades orb15 and bb_mr on today's real charts, minute by minute
+# (45 days of warm-up first, like the replay page), then every A+ filter decides on each trade
+# using ONLY trades that had already closed before it. Usage: python3 today_sim.py [YYYY-MM-DD]
+import json, os, sys
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+if os.path.exists("/opt/kalshi/smc.env"):                      # keys stay on the server
+    for ln in open("/opt/kalshi/smc.env"):
+        if "=" in ln and not ln.strip().startswith("#"):
+            k, v = ln.strip().split("=", 1); os.environ.setdefault(k.replace("export ", "").strip(), v.strip().strip('"').strip("'"))
+sys.path.insert(0, "/opt/kalshi"); sys.path.insert(0, ".")
+import smc_bot as m
+ET = ZoneInfo("America/New_York")
+DAY = sys.argv[1] if len(sys.argv) > 1 else datetime.now(ET).strftime("%Y-%m-%d")
+BASE, RISK, CACHE = 250.0, 350.0, "data/trades_aplus.json"
+MK = [s for s in ["QQQ", "GLD", "USO", "SPY", "IWM", "DIA", "SLV"] if os.path.exists(f"data/bars2_{s}.json")]
+if not os.path.exists(CACHE):
+    sys.exit("Run aplus_test.py first (it builds the trade history the filters learn from).")
+HIST = [t for t in json.load(open(CACHE)) if t["date"] < DAY]
+
+m.RISK_DOLLARS = BASE; m.STRATS = ["orb15", "bb_mr"]
+TODAY = []
+print(f"Simulating {DAY} on {', '.join(MK)}...", flush=True)
+for s in MK:
+    B = json.load(open(f"data/bars2_{s}.json"))
+    if not any(m.et_date(b[0]) == DAY for b in B):           # today not saved yet: pull it (full SIP data)
+        d0 = datetime.strptime(DAY, "%Y-%m-%d").replace(tzinfo=ET)
+        try:
+            B += [b for b in m.fetch_bars(s, d0, min(d0 + timedelta(hours=16, minutes=30), datetime.now(timezone.utc) - timedelta(minutes=16)), "sip") if b[0] > B[-1][0]]
+        except Exception as e:
+            print(f"  {s}: couldn't get today's bars ({e})"); continue
+    days = sorted({m.et_date(b[0]) for b in B if m.RTH_A <= m.et_min(b[0]) < m.RTH_B})
+    if DAY not in days:
+        print(f"  {s}: no bars for {DAY}"); continue
+    i = days.index(DAY); start = days[max(0, i - 45)]
+    cx = m.Ctx(s, record=False)
+    for b in B:
+        if start <= m.et_date(b[0]) <= DAY:
+            cx.process(b)
+    got = [t for tr in cx.traders for t in tr.trades if t["date"] == DAY]
+    TODAY += [{k: t.get(k) for k in ("strat", "sym", "date", "t_fill", "t_exit", "pnl", "R", "side", "f", "why")} for t in got]
+    print(f"  {s}: {len(got)} trades", flush=True)
+    del B
+
+def aplus(trades, need, min_n=20, lookback=150):
+    order = sorted(trades, key=lambda t: t["t_fill"]); exits = sorted(trades, key=lambda t: t["t_exit"])
+    hist, j, out = {}, 0, []
+    for t in order:
+        while j < len(exits) and exits[j]["t_exit"] <= t["t_fill"]:
+            e = exits[j]; j += 1
+            for d in m.DIMS:
+                hist.setdefault((d, (e.get("f") or {}).get(d)), []).append(e["R"])
+        sc = [sum(h) / len(h) for d in m.DIMS for h in [hist.get((d, (t.get("f") or {}).get(d)), [])[-lookback:]] if len(h) >= min_n]
+        if len(sc) >= 3 and min(sc) > 0 and sum(sc) / len(sc) >= need:
+            out.append(t)
+    return out
+
+def both(trades):
+    a = {id(t) for t in m.adaptive_pick(trades)}
+    return [t for t in m.meta_pick(trades) if id(t) in a]
+
+FILTERS = {"cond": m.adaptive_pick, "AI": m.meta_pick, "both": both,
+           "A+.1": lambda L: aplus(L, 0.10), "A+.2": lambda L: aplus(L, 0.20), "A+.3": lambda L: aplus(L, 0.30)}
+take = {}
+for fn, F in FILTERS.items():
+    ids = set()
+    for st in m.STRATS:
+        ids |= {id(t) for t in F([t for t in HIST + TODAY if t["strat"] == st])}
+    take[fn] = ids
+
+tm = lambda x: datetime.fromtimestamp(x, ET).strftime("%H:%M")
+sc = RISK / BASE
+TODAY.sort(key=lambda t: t["t_fill"])
+print(f"\n{DAY} · what the bot traded on today's charts · ${RISK:.0f} risk per trade · ✓ = that filter takes it\n")
+print(f"{'in':5} {'out':5} {'strategy':8} {'mkt':4} {'side':5} {'R':>6} {'$':>7}   " + " ".join(f"{k:>4}" for k in FILTERS))
+for t in TODAY:
+    print(f"{tm(t['t_fill']):5} {tm(t['t_exit']):5} {t['strat']:8} {t['sym']:4} {t['side']:5} {t['R']:+6.2f} {t['pnl']*sc:+7.0f}   "
+          + " ".join(f"{('✓' if id(t) in take[k] else '·'):>4}" for k in FILTERS))
+if not TODAY:
+    print("No orb15 or bb_mr trades on today's charts.")
+print(f"\n{'filter':16} {'trades':>6} {'W-L':>6} {'today $':>8}")
+rows = [("no filter", TODAY)] + [(k, [t for t in TODAY if id(t) in take[k]]) for k in FILTERS]
+names = {"cond": "conditions > 0", "AI": "AI model", "both": "conditions + AI", "A+.1": "A+ (+0.10R)", "A+.2": "A+ (+0.20R)", "A+.3": "A+ (+0.30R)"}
+for k, L in rows:
+    w = sum(t["pnl"] > 0 for t in L)
+    print(f"{names.get(k, k):16} {len(L):6} {w:>3}-{len(L)-w:<3} {sum(t['pnl'] for t in L)*sc:+8.0f}")
+
+try:
+    live = [t for t in json.load(open("data/lab_live_trades.json")) if t["date"] == DAY and t["strat"] in m.STRATS]
+    print(f"\nWhat the live paper bot actually took today (orb15 / bb_mr): {len(live)} trades, "
+          f"{sum(t['pnl'] > 0 for t in live)}W-{sum(t['pnl'] <= 0 for t in live)}L, ${sum(t['pnl'] for t in live):+.0f} at its own risk size")
+    for t in sorted(live, key=lambda t: t["t_fill"]):
+        print(f"  {tm(t['t_fill'])}-{tm(t['t_exit'])} {t['strat']:8} {t['sym']:4} {t['side']:5} {t['R']:+.2f}R ${t['pnl']:+.0f}")
+except Exception:
+    pass
+print("\nOne day is a sanity check (does the filter skip the obvious junk?), not proof. The 2026 table decides.")
