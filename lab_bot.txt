@@ -410,8 +410,9 @@ class Trader:
         self.trades.append(tr)
         if cx.record:
             with lock:
-                LIVE["trades"].append(tr)
-                save_live()
+                if not is_dup(tr, LIVE["trades"]):
+                    LIVE["trades"].append(tr)
+                    save_live()
 
     def describe(self):
         if self.pos:
@@ -1074,6 +1075,18 @@ def run_backtest():
     STATUS["backtest"] = "done"
     return hist
 
+def is_dup(tr, have):
+    # same strategy, same market, same side, filled within 10 minutes = the same trade seen twice (happens after a restart)
+    return any(o["strat"] == tr["strat"] and o["sym"] == tr["sym"] and o["side"] == tr["side"]
+               and abs(o["t_fill"] - tr["t_fill"]) < 600 for o in have)
+
+def dedupe(trades):
+    out = []
+    for t in sorted(trades, key=lambda t: t["t_fill"]):
+        if not is_dup(t, out):
+            out.append(t)
+    return out
+
 def save_live():
     with open(LIVE_FILE, "w") as f:
         json.dump(LIVE["trades"], f)
@@ -1082,6 +1095,13 @@ def live_loop(hist):
     try:
         with open(LIVE_FILE) as f:
             LIVE["trades"] = json.load(f)
+        clean = dedupe(LIVE["trades"])
+        if len(clean) < len(LIVE["trades"]):
+            with open(LIVE_FILE + ".before_dedupe", "w") as f:
+                json.dump(LIVE["trades"], f)                           # untouched copy, just in case
+            print(f"removed {len(LIVE['trades']) - len(clean)} duplicate trades", flush=True)
+            LIVE["trades"] = clean
+            save_live()
     except Exception:
         LIVE["trades"] = []
     ctxs, last = {}, {}
