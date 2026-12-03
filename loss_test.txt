@@ -1,0 +1,83 @@
+# Can we make sweep_pd's losses smaller on Nasdaq (QQQ->MNQ), gold (GLD->MGC) and oil (USO->MCL)?
+# Same entries every time; only the trade management changes. Uses the lab bot's own code and 2 years of
+# cached bars, $250 risk per trade, fees + slippage included. Nothing is tuned to the data.
+# For each version: overall, the last 30% of days on their own (the "exam"), month by month, per market,
+# and 10,000 reshuffled LucidPro 50K evaluations (pass vs blow).
+import json, os, sys, random, datetime as dt
+sys.path.insert(0, "/opt/kalshi"); sys.path.insert(0, ".")
+import smc_bot as m
+if not hasattr(m, "BE_AT_R"):
+    print("Install the newest lab_bot.txt first (it adds the break-even-at-R setting)."); raise SystemExit
+
+MKTS = [s for s in ["QQQ", "GLD", "USO"] if os.path.exists(f"data/bars2_{s}.json")]
+RISK = 250.0
+VERSIONS = {  # name: settings
+    "live (BE after structure)": dict(SWEEP_BE=1, BE_AT_R=0.0, TIME_STOP=0, SCALE_OUT=0, scratch=None),
+    "no break-even at all":      dict(SWEEP_BE=0, BE_AT_R=0.0, TIME_STOP=0, SCALE_OUT=0, scratch=None),
+    "BE once +0.5R":             dict(SWEEP_BE=0, BE_AT_R=0.5, TIME_STOP=0, SCALE_OUT=0, scratch=None),
+    "BE once +1R":               dict(SWEEP_BE=0, BE_AT_R=1.0, TIME_STOP=0, SCALE_OUT=0, scratch=None),
+    "live + time stop 30m":      dict(SWEEP_BE=1, BE_AT_R=0.0, TIME_STOP=30, SCALE_OUT=0, scratch=None),
+    "live + time stop 60m":      dict(SWEEP_BE=1, BE_AT_R=0.0, TIME_STOP=60, SCALE_OUT=0, scratch=None),
+    "live + scratch 15m/0.5R":   dict(SWEEP_BE=1, BE_AT_R=0.0, TIME_STOP=0, SCALE_OUT=0, scratch=(15, 0.5)),
+    "live + half off at +1R":    dict(SWEEP_BE=1, BE_AT_R=0.0, TIME_STOP=0, SCALE_OUT=1, scratch=None),
+}
+
+BARS = {s: json.load(open(f"data/bars2_{s}.json")) for s in MKTS}
+DAYS = sorted({m.et_date(b[0]) for B in BARS.values() for b in B if m.et_min(b[0]) >= m.RTH_A})
+CUT = DAYS[int(len(DAYS) * 0.7)]
+WEEKS = len(DAYS) / 5
+
+def run(cfg):
+    for k in ("SWEEP_BE", "BE_AT_R", "TIME_STOP", "SCALE_OUT"):
+        setattr(m, k, cfg[k])
+    m.RISK_DOLLARS = RISK; m.STRATS = ["sweep_pd"]; m.SWEEP_RR = 2.0
+    T = []
+    for s, B in BARS.items():
+        cx = m.Ctx(s, record=False)
+        for tr in cx.traders:
+            tr.st.scratch = cfg["scratch"]
+        for b in B:
+            cx.process(b)
+        for tr in cx.traders:
+            T += tr.trades
+    return sorted(T, key=lambda t: t["t_exit"])
+
+random.seed(5)
+def lucid(P, runs=10000):
+    ps = bl = 0
+    for _ in range(runs):
+        eq = peak = 0.0
+        for _ in range(3000):
+            eq += random.choice(P); peak = max(peak, eq)
+            if eq >= 3000: ps += 1; break
+            if eq <= min(peak - 2000, 100): bl += 1; break
+    return ps / runs, bl / runs
+
+avgR = lambda L: sum(t["pnl"] for t in L) / RISK / len(L) if L else float("nan")
+print(f"sweep_pd on {', '.join(MKTS)} · {DAYS[0]} to {DAYS[-1]} · exam = days from {CUT}\n", flush=True)
+rows = []
+for name, cfg in VERSIONS.items():
+    T = run(cfg)
+    if not T:
+        print(f"{name}: no trades"); continue
+    months = sorted({t["date"][:7] for t in T})
+    mo = [avgR([t for t in T if t["date"][:7] == mm]) for mm in months]
+    ex = [t for t in T if t["date"] >= CUT]
+    worst = min(t["pnl"] for t in T)
+    ps, bl = lucid([t["pnl"] for t in T])
+    losers = [t["pnl"] for t in T if t["pnl"] < 0]
+    rows.append((name, T, mo, months))
+    print(f"{name:26} n={len(T):3} ({len(T)/WEEKS:.1f}/wk)  win={sum(t['pnl'] > 0 for t in T)/len(T)*100:3.0f}%  "
+          f"avg={avgR(T):+.3f}R  exam={avgR(ex):+.3f}R  avg loss=${(sum(losers)/len(losers) if losers else 0):+.0f}  "
+          f"+months {sum(v > 0 for v in mo)}/{len(mo)}  Lucid pass {ps*100:.0f}% / blow {bl*100:.0f}%", flush=True)
+    print("    by market: " + "  ".join(f"{s} {avgR([t for t in T if t['sym'] == s]):+.2f}R" for s in MKTS), flush=True)
+
+print("\nmonth by month (avg R per trade):")
+if rows:
+    months = rows[0][3]
+    print(f"{'':26} " + " ".join(f"{mm[2:]:>6}" for mm in months))
+    for name, T, mo, mm_ in rows:
+        d = dict(zip(mm_, mo))
+        print(f"{name:26} " + " ".join((f"{d[mm]:+6.2f}" if mm in d else "     -") for mm in months))
+print("\nA change is worth using only if avg R AND the exam go up vs live, and Lucid pass% beats blow%.")
+print("'avg loss' shows whether losses got smaller; it only matters if total profit holds up too.")

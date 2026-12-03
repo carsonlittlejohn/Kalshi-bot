@@ -55,6 +55,7 @@ ORB5_RR        = env("ORB5_RR", 10.0)          # orb5 target in R (else exits at
 BB_K           = env("BB_K", 2.0)              # bb_mr band width in standard deviations
 TIME_STOP      = env("TIME_STOP", 0)           # minutes; close a trade that has not hit stop/target by then (0 = off)
 SCALE_OUT      = env("SCALE_OUT", 0)           # 1 = take half off at +1R and move the stop to break-even
+BE_AT_R        = env("BE_AT_R", 0.0)           # move the stop to entry once a trade has been this many R in profit (0 = off)
 GAP_MIN        = env("GAP_MIN", 0.15)          # gap_go: minimum opening gap, % of previous close
 GAP_RR         = env("GAP_RR", 2.5)            # gap_go: target in R
 GAP_STOP       = env("GAP_STOP", "swing")      # gap_go: "or" = other side of 5-min range, "swing" = low of last 10 bars
@@ -317,6 +318,8 @@ class Trader:
                 if p["scale"] and not p["half"] and p["target"] > p["entry"] + p["risk"] and cx.H(n, s) >= p["entry"] + p["risk"]:
                     p["half"], p["stop"] = True, max(p["stop"], p["entry"])
                 if p["be"] is not None and not p["be_done"] and cx.C(n, s) > p["be"]:
+                    p["be_done"], p["stop"] = True, max(p["stop"], p["entry"])
+                if BE_AT_R and not p["be_done"] and p["mfe"] >= BE_AT_R:
                     p["be_done"], p["stop"] = True, max(p["stop"], p["entry"])
                 if TIME_STOP and cx.t[n] - p["t_fill"] >= TIME_STOP * 60:
                     self.close(cx.C(n, s), "time stop", cx.t[n])
