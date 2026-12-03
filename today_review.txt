@@ -1,0 +1,111 @@
+# Today's review for BOTH dashboards. Usage: python3 today_review.py [YYYY-MM-DD]
+#  1) BTC Kalshi paper bot: today's trades by strategy, vs each strategy's whole history.
+#  2) Lab (futures) paper bot: today's live trades by strategy, vs history, AND a full-data (SIP)
+#     replay of today with every strategy, to see what the cheaper live feed (IEX) got wrong.
+import json, os, sys
+from datetime import datetime
+from zoneinfo import ZoneInfo
+ET = ZoneInfo("America/New_York")
+DAY = sys.argv[1] if len(sys.argv) > 1 else datetime.now(ET).strftime("%Y-%m-%d")
+os.chdir("/opt/kalshi")
+day_of = lambda ts: datetime.fromtimestamp(ts, ET).strftime("%Y-%m-%d")
+hm = lambda ts: datetime.fromtimestamp(ts, ET).strftime("%H:%M")
+
+# ============================ 1) BTC ============================
+print(f"==================== BTC KALSHI PAPER · {DAY} (ET) ====================")
+P = json.load(open("data/paper_trades.json"))
+done = [t for t in P if t.get("result")]
+def line(name, L):
+    if not L:
+        return f"{name:14} {'–':>5}"
+    w = sum(t["result"] == "win" for t in L); c = sum(t["result"] == "cut" for t in L); l = len(L) - w - c
+    pnl = sum(t["pnl"] or 0 for t in L); ctr = sum(t["contracts"] for t in L)
+    px = sum(t["price"] for t in L) / len(L)
+    return (f"{name:14} {len(L):5} {w:4}-{l}-{c:<3} {w/len(L)*100:5.0f}% {px:6.0f}¢ {px:6.0f}% "
+            f"{pnl:+9.2f} {pnl/ctr*100:+7.1f}¢")
+hdr = f"{'strategy':14} {'trades':>5} {'W-L-cut':>8} {'win%':>6} {'avg px':>7} {'needs':>6} {'$':>9} {'per ctr':>8}"
+strats = sorted({t["strategy"] for t in done})
+print("TODAY\n" + hdr)
+for s in strats:
+    print(line(s, [t for t in done if t["strategy"] == s and day_of(t["time"]) == DAY]))
+print("\nALL DAYS SO FAR\n" + hdr)
+for s in strats:
+    print(line(s, [t for t in done if t["strategy"] == s]))
+print("\n'needs' = win rate needed to break even at that average price (before fees). win% above it = making money.")
+T = sorted([t for t in done if day_of(t["time"]) == DAY], key=lambda t: t["time"])
+if T:
+    print("\nToday's BTC trades:")
+    for t in T:
+        print(f"  {hm(t['time'])} {t['strategy']:13} {('UP' if t['side']=='yes' else 'DOWN'):4} @{t['price']:3.0f}¢ x{t['contracts']:<4} "
+              f"{t['result']:4} {t['pnl']:+8.2f}  btc ${t.get('btc',0):,.0f} dist {t.get('dist',0)*100:+.2f}%")
+op = [t for t in P if not t.get("result") and day_of(t["time"]) == DAY]
+if op:
+    print(f"  ({len(op)} still waiting to settle)")
+
+# ============================ 2) LAB ============================
+print(f"\n==================== LAB (FUTURES) PAPER · {DAY} ====================")
+L = json.load(open("data/lab_live_trades.json"))
+def lline(name, X):
+    if not X:
+        return f"{name:12} {'–':>5}"
+    w = sum(t["pnl"] > 0 for t in X)
+    return f"{name:12} {len(X):5} {w:3}-{len(X)-w:<3} {w/len(X)*100:5.0f}% {sum(t['R'] for t in X)/len(X):+6.2f} {sum(t['pnl'] for t in X):+9.0f}"
+lh = f"{'strategy':12} {'trades':>5} {'W-L':>7} {'win%':>6} {'avg R':>6} {'$':>9}"
+ls = sorted({t["strat"] for t in L})
+print("TODAY (live feed)\n" + lh)
+for s in ls:
+    X = [t for t in L if t["strat"] == s and t["date"] == DAY]
+    if X: print(lline(s, X))
+print("\nALL LIVE DAYS SO FAR\n" + lh)
+for s in ls:
+    print(lline(s, [t for t in L if t["strat"] == s]))
+
+# full-data replay of today, every strategy
+for ln in (open("smc.env") if os.path.exists("smc.env") else []):
+    if "=" in ln and not ln.strip().startswith("#"):
+        k, v = ln.strip().split("=", 1); os.environ.setdefault(k.replace("export ", "").strip(), v.strip().strip('"').strip("'"))
+sys.path.insert(0, "/opt/kalshi")
+import smc_bot as m
+from datetime import timedelta, timezone
+m.RISK_DOLLARS = m.RISK_DOLLARS
+S = []
+print(f"\nReplaying {DAY} on full market data (SIP), every strategy, 45-day warm-up...", flush=True)
+for s in m.SYMBOLS:
+    try:
+        B = json.load(open(f"data/bars2_{s}.json"))
+    except Exception:
+        continue
+    if not any(m.et_date(b[0]) == DAY for b in B):
+        d0 = datetime.strptime(DAY, "%Y-%m-%d").replace(tzinfo=ET)
+        try:
+            B += [b for b in m.fetch_bars(s, d0, min(d0 + timedelta(hours=16, minutes=30), datetime.now(timezone.utc) - timedelta(minutes=16)), "sip") if b[0] > B[-1][0]]
+        except Exception as e:
+            print(f"  {s}: couldn't get today's bars ({e})"); continue
+    days = sorted({m.et_date(b[0]) for b in B if m.RTH_A <= m.et_min(b[0]) < m.RTH_B})
+    if DAY not in days:
+        continue
+    i = days.index(DAY); start = days[max(0, i - 45)]
+    cx = m.Ctx(s, record=False)
+    for b in B:
+        if start <= m.et_date(b[0]) <= DAY:
+            cx.process(b)
+    S += [t for tr in cx.traders for t in tr.trades if t["date"] == DAY]
+    del B
+print(f"TODAY on full data (${m.RISK_DOLLARS:.0f} risk)\n" + lh)
+for s in sorted({t["strat"] for t in S}):
+    print(lline(s, [t for t in S if t["strat"] == s]))
+live_today = [t for t in L if t["date"] == DAY]
+key = lambda t: (t["strat"], t["sym"], t["side"], round(t["t_fill"] / 600))
+sk, lk = {key(t) for t in S}, {key(t) for t in live_today}
+print(f"\nLive vs full data: live took {len(live_today)} trades, full data {len(S)}; "
+      f"{len(lk - sk)} live trades full data would NOT have taken, {len(sk - lk)} full-data trades live missed.")
+diff = [t for t in live_today if key(t) not in sk]
+for t in sorted(diff, key=lambda t: t["t_fill"])[:12]:
+    print(f"  live only: {hm(t['t_fill'])} {t['strat']:10} {t['sym']:4} {t['side']:5} {t['R']:+.2f}R ${t['pnl']:+.0f}")
+same = [(a, b) for a in live_today for b in S if key(a) == key(b)]
+gap = [(a, b) for a, b in same if abs(a["R"] - b["R"]) >= 1]
+if gap:
+    print("  same trade, very different result (live feed vs full data):")
+    for a, b in gap[:10]:
+        print(f"    {hm(a['t_fill'])} {a['strat']:10} {a['sym']:4} live {a['R']:+.2f}R vs full data {b['R']:+.2f}R")
+print("\nDone. Send me screenshots of everything above.")
