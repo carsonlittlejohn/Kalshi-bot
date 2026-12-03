@@ -1216,6 +1216,44 @@ def snapshot():
                 "now": now_rows, "live": live, "recent": trades[-25:][::-1], "bt": BT}
 
 
+TRADE_BARS = {}   # (sym, date) -> bars, cached so a trade chart loads once
+
+def trade_list():
+    with lock:
+        T = list(LIVE["trades"])
+    out = []
+    for i, t in enumerate(T):
+        out.append({"i": i, "date": t["date"], "sym": t["sym"], "fut": t.get("fut", ""), "strat": t["strat"], "side": t["side"],
+                    "R": t["R"], "pnl": t["pnl"], "why": t["why"], "t_fill": t["t_fill"]})
+    return list(reversed(out))[:150]
+
+def trade_detail(i):
+    with lock:
+        if not 0 <= i < len(LIVE["trades"]):
+            return {"error": "No such trade."}
+        t = dict(LIVE["trades"][i])
+    t.pop("f", None)
+    key = (t["sym"], t["date"])
+    if key not in TRADE_BARS:
+        day = datetime.strptime(t["date"], "%Y-%m-%d").replace(tzinfo=ET)
+        start, end = day - timedelta(days=5), day.replace(hour=16)
+        feed = "sip" if time.time() - end.timestamp() > 20 * 60 else "iex"
+        try:
+            bars = fetch_bars(t["sym"], start, min(end, datetime.now(timezone.utc) - timedelta(minutes=16) if feed == "sip" else end), feed)
+        except Exception as e:
+            return {"error": f"Couldn't load prices: {e}"}
+        TRADE_BARS[key] = bars
+        if len(TRADE_BARS) > 40:
+            TRADE_BARS.pop(next(iter(TRADE_BARS)))
+    bars = TRADE_BARS[key]
+    rth = [b for b in bars if RTH_A <= et_min(b[0]) < RTH_B]
+    days = sorted({et_date(b[0]) for b in rth})
+    prev = [d for d in days if d < t["date"]]
+    pd_ = [b for b in rth if et_date(b[0]) == prev[-1]] if prev else []
+    return {"trade": t, "about": ABOUT.get(t["strat"], ""), "bb_k": BB_K, "fut_ratio": FUT.get(t["sym"], (0, 1))[1],
+            "bars": [[b[0], b[1], b[2], b[3], b[4], b[5]] for b in rth if et_date(b[0]) in (prev[-1:] + [t["date"]])],
+            "pdh": max(b[2] for b in pd_) if pd_ else None, "pdl": min(b[3] for b in pd_) if pd_ else None}
+
 def clean_json(x):
     """Browsers can't read NaN/Infinity in JSON, so turn them into null."""
     if isinstance(x, float):
@@ -1283,6 +1321,17 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 cd = {"error": f"Chart error: {type(e).__name__}: {e}", "symbols": SYMBOLS}
             body, ctype = json.dumps(cd).encode(), "application/json"
+        elif self.path.startswith("/api/trades"):
+            body, ctype = json.dumps(clean_json(trade_list())).encode(), "application/json"
+        elif self.path.startswith("/api/trade"):
+            try:
+                i = int(self.path.split("i=")[-1].split("&")[0])
+                d = trade_detail(i)
+            except Exception as e:
+                d = {"error": f"{type(e).__name__}: {e}"}
+            body, ctype = json.dumps(clean_json(d)).encode(), "application/json"
+        elif self.path.startswith("/trades"):
+            body, ctype = TRADES_PAGE.encode(), "text/html; charset=utf-8"
         elif self.path.startswith("/chart"):
             body, ctype = CHART_PAGE.encode(), "text/html; charset=utf-8"
         else:
@@ -1375,6 +1424,75 @@ poll();setInterval(poll,15000);
 </script></body></html>"""
 
 
+TRADES_PAGE = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Trade Replays</title>
+<style>
+:root{--bg:#07090d;--panel:#0d1117;--line:#1c2430;--ink:#d7e2ee;--mute:#6f7f93;--up:#22c55e;--dn:#ef4444;--acc:#5eead4}
+*{box-sizing:border-box;min-width:0}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 ui-monospace,Consolas,monospace}
+.wrap{max-width:1100px;margin:auto;padding:10px 12px}a{color:var(--acc)}
+.p{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px;margin:10px 0}
+h3{margin:0 0 6px;font-size:12px;color:var(--acc);letter-spacing:.04em}
+.row{display:flex;justify-content:space-between;gap:8px;padding:9px 6px;border-bottom:1px solid var(--line);cursor:pointer;min-height:44px;align-items:center}
+.row:hover,.row.on{background:#0a0e14}.up{color:var(--up)}.dn{color:var(--dn)}.mute{color:var(--mute)}
+#cv{width:100%;height:58vh;display:block}
+select{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit;min-height:40px}
+.key span{margin-right:10px;white-space:nowrap;font-size:12px}
+</style></head><body><div class="wrap">
+<div style="display:flex;justify-content:space-between;align-items:center"><a href="/chart">← Live chart</a><a href="/">Strategy lab</a></div>
+<div class="p" id="detail" hidden><h3 id="title"></h3><div id="info" class="mute" style="margin-bottom:6px"></div>
+<canvas id="cv"></canvas>
+<div class="key mute"><span style="color:#93c5fd">— Bollinger bands</span><span style="color:#facc15">— VWAP</span><span style="color:#ef4444">— prev-day high</span><span style="color:#22c55e">— prev-day low</span><span>▲▼ entry · ✕ exit · dashed = stop</span></div>
+<p id="about" style="margin:8px 0 0"></p></div>
+<div class="p"><h3>LIVE PAPER TRADES · TAP ONE TO REPLAY IT</h3>
+<div style="margin-bottom:6px"><select id="f"><option value="">All strategies</option></select></div><div id="list" class="mute">Loading…</div></div>
+</div>
+<script>
+{
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const tm=t=>new Date(t*1000).toLocaleTimeString('en-US',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit',hour12:false});
+let L=[],D=null,sel=null;
+async function list(){try{L=await (await fetch('/api/trades',{cache:'no-store'})).json()}catch(e){$('list').textContent='Bot not reachable';return}
+ const ss=[...new Set(L.map(t=>t.strat))].sort();$('f').innerHTML='<option value="">All strategies</option>'+ss.map(s=>`<option>${esc(s)}</option>`).join('');
+ const want=(location.hash||'').slice(1);if(want&&ss.includes(want))$('f').value=want;rows()}
+function rows(){const f=$('f').value,X=L.filter(t=>!f||t.strat===f);
+ $('list').innerHTML=X.length?X.map(t=>`<div class="row${t.i===sel?' on':''}" data-i="${t.i}"><span>${esc(t.date.slice(5))} ${tm(t.t_fill)} · ${esc(t.sym)} · ${esc(t.strat)} <b class="${t.side==='LONG'?'up':'dn'}">${t.side}</b></span><b class="${t.R>=0?'up':'dn'}">${t.R>=0?'+':''}${(+t.R).toFixed(2)}R</b></div>`).join(''):'No trades yet.';
+ document.querySelectorAll('.row').forEach(r=>r.onclick=()=>open(+r.dataset.i))}
+$('f').onchange=rows;
+async function open(i){sel=i;rows();$('detail').hidden=false;$('title').textContent='Loading prices…';$('info').textContent='';$('about').textContent='';
+ try{D=await (await fetch('/api/trade?i='+i,{cache:'no-store'})).json()}catch(e){$('title').textContent='Bot not reachable';return}
+ if(D.error){$('title').textContent=D.error;return}
+ const t=D.trade;$('title').textContent=`${t.strat} · ${t.sym} (${t.fut}) · ${t.side} · ${t.date}`;
+ $('info').innerHTML=`entry <b>${t.entry}</b> at ${tm(t.t_fill)} → exit <b>${t.exit}</b> at ${tm(t.t_exit)} (${esc(t.why)}) · stop ${t.stop0} · <b class="${t.R>=0?'up':'dn'}">${t.R>=0?'+':''}${(+t.R).toFixed(2)}R · $${Math.round(t.pnl)}</b> · ${t.micros} micros${t.src?'<br>why it entered: '+esc(t.src):''}`;
+ $('about').textContent=D.about?'Strategy rule: '+D.about:'';draw();$('detail').scrollIntoView({behavior:'smooth'})}
+function five(b){const o=[];let cur=null;b.forEach(x=>{const k=Math.floor(x[0]/300);if(!cur||cur.k!==k){cur={k,t:k*300,o:x[1],h:x[2],l:x[3],c:x[4],v:x[5]};o.push(cur)}else{cur.h=Math.max(cur.h,x[2]);cur.l=Math.min(cur.l,x[3]);cur.c=x[4];cur.v+=x[5]}});return o}
+function draw(){if(!D||D.error)return;const c=$('cv'),r=devicePixelRatio||1,W=c.clientWidth,H=c.clientHeight;c.width=W*r;c.height=H*r;const x=c.getContext('2d');x.setTransform(r,0,0,r,0,0);x.clearRect(0,0,W,H);
+ const t=D.trade,day=t.date,all=five(D.bars),k=D.bb_k||2;
+ const bb=all.map((b,i)=>{if(i<19)return null;const w=all.slice(i-19,i+1).map(z=>z.c),mu=w.reduce((a,z)=>a+z,0)/20,sd=Math.sqrt(w.reduce((a,z)=>a+(z-mu)**2,0)/20);return[mu,mu+k*sd,mu-k*sd]});
+ const et=s=>new Date(s*1000).toLocaleDateString('en-CA',{timeZone:'America/New_York'});
+ const idx=all.map((b,i)=>i).filter(i=>et(all[i].t)===day);if(!idx.length){x.fillStyle='#6f7f93';x.fillText('No price data for this day.',10,20);return}
+ const B=idx.map(i=>all[i]),BB=idx.map(i=>bb[i]);
+ let pv=0,vv=0;const V=B.map(b=>{const tp=(b.h+b.l+b.c)/3;pv+=tp*(b.v||1);vv+=(b.v||1);return pv/vv});
+ let lo=Math.min(...B.map(b=>b.l)),hi=Math.max(...B.map(b=>b.h));[t.stop0,t.entry,t.exit].forEach(v=>{lo=Math.min(lo,v);hi=Math.max(hi,v)});const pad=(hi-lo)*.06||1;lo-=pad;hi+=pad;
+ const Rr=62,X=i=>6+(W-Rr-12)*(i+.5)/B.length,Y=v=>8+(H-30)*(1-(v-lo)/(hi-lo)),cw=Math.max(2,(W-Rr-12)/B.length*.7);
+ x.font='11px ui-monospace';x.strokeStyle='#1c2430';x.fillStyle='#6f7f93';
+ for(let q=0;q<=5;q++){const v=lo+(hi-lo)*q/5;x.beginPath();x.moveTo(0,Y(v));x.lineTo(W-Rr,Y(v));x.stroke();x.fillText(v.toFixed(2),W-Rr+4,Y(v)+4)}
+ for(let i=0;i<B.length;i+=Math.max(1,Math.floor(B.length/6)))x.fillText(tm(B[i].t),Math.max(2,X(i)-16),H-6);
+ const hl=(v,col,dash,txt)=>{if(v==null||v<lo||v>hi)return;x.setLineDash(dash?[5,4]:[]);x.strokeStyle=col;x.lineWidth=1.2;x.beginPath();x.moveTo(0,Y(v));x.lineTo(W-Rr,Y(v));x.stroke();x.setLineDash([]);x.fillStyle=col;x.fillText(txt,4,Y(v)-3)};
+ hl(D.pdh,'#ef4444',0,'PDH');hl(D.pdl,'#22c55e',0,'PDL');
+ const line=(arr,j,col,w)=>{x.strokeStyle=col;x.lineWidth=w;x.beginPath();let s=0;arr.forEach((v,i)=>{const y=v==null?null:(j==null?v:v[j]);if(y==null){s=0;return}s?x.lineTo(X(i),Y(y)):x.moveTo(X(i),Y(y));s=1});x.stroke()};
+ x.globalAlpha=.9;line(BB,1,'#93c5fd',1.2);line(BB,2,'#93c5fd',1.2);x.setLineDash([3,3]);line(BB,0,'#93c5fd',1);x.setLineDash([]);x.globalAlpha=1;line(V,null,'#facc15',1.2);
+ B.forEach((b,i)=>{const up=b.c>=b.o;x.strokeStyle=x.fillStyle=up?'#22c55e':'#ef4444';x.beginPath();x.moveTo(X(i),Y(b.h));x.lineTo(X(i),Y(b.l));x.stroke();const y1=Y(Math.max(b.o,b.c)),y2=Y(Math.min(b.o,b.c));x.fillRect(X(i)-cw/2,y1,cw,Math.max(1,y2-y1))});
+ const bi=s=>{let j=0;B.forEach((b,i)=>{if(b.t<=s)j=i});return j};const i1=bi(t.t_fill),i2=bi(t.t_exit),L1=t.side==='LONG';
+ x.setLineDash([5,4]);x.strokeStyle='#ef4444';x.beginPath();x.moveTo(X(i1),Y(t.stop0));x.lineTo(X(i2),Y(t.stop0));x.stroke();x.setLineDash([]);
+ x.strokeStyle='#e5e7eb';x.lineWidth=1;x.beginPath();x.moveTo(X(i1),Y(t.entry));x.lineTo(X(i2),Y(t.exit));x.stroke();
+ x.fillStyle=L1?'#22c55e':'#ef4444';x.beginPath();const y=Y(t.entry);x.moveTo(X(i1),y);x.lineTo(X(i1)-7,y+(L1?12:-12));x.lineTo(X(i1)+7,y+(L1?12:-12));x.fill();
+ x.fillStyle=t.R>=0?'#22c55e':'#ef4444';x.font='bold 14px ui-monospace';x.fillText('✕',X(i2)-5,Y(t.exit)+5);x.font='11px ui-monospace';x.fillStyle='#d7e2ee';x.fillText('ENTRY '+t.entry,Math.min(X(i1)+8,W-Rr-90),y+(L1?24:-16))}
+addEventListener('resize',draw);list();
+}
+</script></body></html>"""
+
+
 CHART_PAGE = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Live Chart</title>
 <style>
@@ -1390,7 +1508,7 @@ h3{margin:0 0 6px;font-size:12px;color:var(--acc);letter-spacing:.04em}
 .up{color:var(--up)}.dn{color:var(--dn)}.mute{color:var(--mute)}a{color:var(--acc)}
 .key span{margin-right:10px;white-space:nowrap;font-size:12px}
 </style></head><body><div class="wrap">
-<div style="display:flex;justify-content:space-between;align-items:center"><a href="/">← Strategy lab</a><span class="mute" id="st"></span></div>
+<div style="display:flex;justify-content:space-between;align-items:center"><a href="/">← Strategy lab</a> · <a href="/trades">Trade replays</a><span class="mute" id="st"></span></div>
 <div class="tabs" id="tabs"></div>
 <div class="p"><canvas id="cv"></canvas>
 <div class="key mute"><span style="color:#ef4444">— prev-day high</span><span style="color:#22c55e">— prev-day low</span><span style="color:#f59e0b">- - premarket</span><span style="color:#a78bfa">- - 5-min range</span><span style="color:#facc15">— VWAP</span><span style="color:#22c55e">▮ bullish FVG</span><span style="color:#ef4444">▮ bearish FVG</span><span>(faded = filled)</span></div></div>
