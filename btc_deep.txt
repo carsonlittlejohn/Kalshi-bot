@@ -1,0 +1,75 @@
+# BTC deep test for the strategies running on the live BTC bot, over every 2026 window the backfill has.
+# First run: python3 btc_backfill.py 340   (downloads all of 2026 Kalshi can give; cached after that)
+# Same rules as the live bot: buy at the ask, real Kalshi fee at 100 contracts, one trade per window.
+# Stop versions sell at the bid (fee again) when our side's price falls to the stop.
+import json, math, os, random, datetime as dt
+HERE = "/opt/kalshi" if os.path.exists("/opt/kalshi/data") else "."
+C = os.path.join(HERE, "data", "backfill")
+markets = json.load(open(os.path.join(C, "markets.json")))
+btc = {int(k): v for k, v in json.load(open(os.path.join(C, "btc_1m.json"))).items()}
+fee = lambda c: math.ceil(round(0.07 * 100 * (c / 100) * (1 - c / 100) * 100, 6)) / 100
+
+V = {  # name: (min secs left, max secs left, min distance %, min price, max price, stop)
+    "late_leader":  (120, 240, 0.10, 60, 88, None),
+    "late_far":     (120, 240, 0.15, 60, 88, None),
+    "late_stop50":  (120, 240, 0.10, 60, 88, ("abs", 50)),
+    "late_stop20":  (120, 240, 0.10, 60, 88, ("rel", 20)),
+    "momentum_55":  (720, 840, 0.03, 55, 70, None),
+}
+res = {k: [] for k in V}
+for tk, m in markets.items():
+    f = os.path.join(C, "candles", tk + ".json")
+    if not os.path.exists(f):
+        continue
+    q, yb, ya = [], None, None
+    for t, b, a in sorted(json.load(open(f))):
+        yb = b if b is not None else yb; ya = a if a is not None else ya
+        q.append((t, yb, ya))
+    for k, (lo, hi, dmin, pmin, pmax, stop) in V.items():
+        for i, (t, b, a) in enumerate(q):
+            p = btc.get(t - 60); secs = m["close"] - t
+            if p is None or a is None or b is None or not lo <= secs <= hi:
+                continue
+            d = (p - m["target"]) / m["target"] * 100
+            if abs(d) < dmin:
+                continue
+            side = "yes" if d > 0 else "no"
+            px = round(a if side == "yes" else 100 - b)
+            if not pmin <= px <= pmax:
+                continue
+            win = m["result"] == side
+            out, how = (100 if win else 0) - px - fee(px), ("win" if win else "loss")
+            if stop:
+                lvl = stop[1] if stop[0] == "abs" else px - stop[1]
+                for t2, b2, a2 in q[i + 1:]:
+                    if m["close"] - t2 < 15:
+                        break
+                    bid = b2 if side == "yes" else (100 - a2 if a2 is not None else None)
+                    if bid is not None and bid <= lvl:
+                        bid = max(1, round(bid)); out = bid - px - fee(px) - fee(bid); how = "cut"; break
+            res[k].append({"close": m["close"], "pc": out, "how": how})
+            break
+
+avg = lambda L: sum(x["pc"] for x in L) / len(L) if L else float("nan")
+mon = lambda x: dt.datetime.fromtimestamp(x["close"]).strftime("%y-%m")
+allc = sorted(m["close"] for m in markets.values())
+print(f"{len(markets)} settled windows · {dt.datetime.fromtimestamp(allc[0]):%b %d %Y} to {dt.datetime.fromtimestamp(allc[-1]):%b %d %Y}\n")
+print(f"{'strategy':13} {'trades':>6} {'win':>4} {'c/contract':>10} {'last 30d':>9} {'$ total':>9}  chance a 100-trade run ends UP")
+random.seed(4)
+now = allc[-1]
+for k, L in res.items():
+    if not L:
+        print(f"{k:13} {0:6}"); continue
+    rec = [x for x in L if x["close"] >= now - 30 * 86400]
+    P = [x["pc"] for x in L]
+    up = sum(sum(random.choice(P) for _ in range(100)) > 0 for _ in range(5000)) / 5000
+    print(f"{k:13} {len(L):6} {sum(x['how'] == 'win' for x in L)/len(L)*100:3.0f}% {avg(L):+9.1f}c {avg(rec):+8.1f}c {sum(P):+9.0f}  {up*100:.0f}%")
+months = sorted({mon(x) for L in res.values() for x in L})
+print("\nmonth by month (c/contract; + = made money that month):")
+print(f"{'':13} " + " ".join(f"{mm:>6}" for mm in months))
+for k, L in res.items():
+    print(f"{k:13} " + " ".join((f"{avg([x for x in L if mon(x) == mm]):+6.1f}" if any(mon(x) == mm for x in L) else "     -") for mm in months))
+print("\nc/contract = average profit per contract after fees (= $ per trade at 100 contracts).")
+print("Checks once a minute with Coinbase BTC (the live bot checks every 5 s), so it's close, not exact.")
+print("If a strategy only works in the most recent months, that's either 'today's market' or a hot streak:")
+print("the live bot over the next few weeks is what tells them apart.")
