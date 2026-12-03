@@ -1456,7 +1456,7 @@ async function list(){try{L=await (await fetch('/api/trades',{cache:'no-store'})
  const ss=[...new Set(L.map(t=>t.strat))].sort();$('f').innerHTML='<option value="">All strategies</option>'+ss.map(s=>`<option>${esc(s)}</option>`).join('');
  const want=(location.hash||'').slice(1);if(want&&ss.includes(want))$('f').value=want;rows()}
 function rows(){const f=$('f').value,X=L.filter(t=>!f||t.strat===f);
- $('list').innerHTML=X.length?X.map(t=>`<div class="row${t.i===sel?' on':''}" data-i="${t.i}"><span>${esc(t.date.slice(5))} ${tm(t.t_fill)} · ${esc(t.sym)} · ${esc(t.strat)} <b class="${t.side==='LONG'?'up':'dn'}">${t.side}</b></span><b class="${t.R>=0?'up':'dn'}">${t.R>=0?'+':''}${(+t.R).toFixed(2)}R</b></div>`).join(''):'No trades yet.';
+ $('list').innerHTML=X.length?X.map(t=>`<div class="row${t.i===sel?' on':''}" data-i="${t.i}"><span>${esc(t.date.slice(5))} ${tm(t.t_fill)} · ${esc(t.sym)} · ${esc(t.strat)} <b class="${t.side==='LONG'?'up':'dn'}">${t.side}</b></span><b class="${t.R>=0?'up':'dn'}" style="white-space:nowrap">${t.R>=0?'+':''}${(+t.R).toFixed(2)}R · ${t.pnl>=0?'+':'−'}$${Math.abs(Math.round(t.pnl)).toLocaleString()}</b></div>`).join(''):'No trades yet.';
  document.querySelectorAll('.row').forEach(r=>r.onclick=()=>open(+r.dataset.i))}
 $('f').onchange=rows;
 async function open(i){sel=i;rows();$('detail').hidden=false;$('title').textContent='Loading prices…';$('info').textContent='';$('about').textContent='';
@@ -1552,7 +1552,7 @@ function cards(){if(!D||D.error){$('sg').innerHTML='';$('td').innerHTML='';retur
  const o=D.orders.map(o=>`<div class="card"><b class="${o.side==='LONG'?'up':'dn'}">${esc(o.kind)}: ${esc(o.strat)} ${o.side}</b><br>entry ${o.entry} · stop ${o.stop} · target ${o.target}<br><b>${o.micros} ${esc(D.fut)} micros</b> for $${D.risk} risk · stop ≈ ${o.fut_pts} ${esc(D.fut)} points<br><span class="mute">${esc(o.src)}</span></div>`).join('');
  const a=D.armed.map(a=>`<div class="card" style="border-left-color:#f59e0b">${esc(a.strat)}: ${esc(a.state)}</div>`).join('');
  $('sg').innerHTML=o+a||'<span class="mute">No setups forming on this market right now.</span>';
- $('td').innerHTML=D.trades.length?D.trades.map(t=>`<div class="card">${tm(t.t_fill)}→${tm(t.t_exit)} · ${esc(t.strat)} <b class="${t.side==='LONG'?'up':'dn'}">${t.side}</b> ${t.entry}→${t.exit} · <b class="${t.R>=0?'up':'dn'}">${t.R>=0?'+':''}${t.R.toFixed(2)}R</b> · ${esc(t.why)}</div>`).join(''):'<span class="mute">None yet today.</span>'}
+ $('td').innerHTML=D.trades.length?D.trades.map(t=>`<div class="card">${tm(t.t_fill)}→${tm(t.t_exit)} · ${esc(t.strat)} <b class="${t.side==='LONG'?'up':'dn'}">${t.side}</b> ${t.entry}→${t.exit} · <b class="${t.R>=0?'up':'dn'}">${t.R>=0?'+':''}${t.R.toFixed(2)}R · ${t.pnl>=0?'+':'−'}$${Math.abs(Math.round(t.pnl)).toLocaleString()}</b> · ${esc(t.why)}</div>`).join(''):'<span class="mute">None yet today.</span>'}
 async function load(){try{D=await (await fetch('/api/chart?sym='+encodeURIComponent(sym||''),{cache:'no-store'})).json();if(!sym&&D.sym)sym=D.sym;if(D.symbols)tabs(D.symbols);draw();cards()}catch(e){$('st').textContent='Bot not reachable ('+e.message+')'}}
 load();setInterval(load,15000);addEventListener('resize',draw);
 }
