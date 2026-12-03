@@ -1,0 +1,102 @@
+# A+ filter test for orb15 and bb_mr: can learning from PAST trades cut the losers?
+# The bot's own code trades orb15 and bb_mr on all 7 markets for 2 years. Each filter decides on every trade
+# using ONLY trades that had already closed before it (no peeking). 2025 = learning only; 2026 is scored.
+# Each trade's "conditions" = market, hour, gap, yesterday's volatility, with/against the gap, weekday,
+# plus stop size, distance from VWAP, place in the day's range, 20-day trend, today's range.
+# Scored with LucidPro 50K rules: $3,000 target, $2,000 trailing (end of day, locks at +$100), $1,200 daily loss.
+import json, os, sys, random
+sys.path.insert(0, "/opt/kalshi"); sys.path.insert(0, ".")
+import smc_bot as m
+BASE, YEAR, CACHE = 250.0, "2026-01-01", "data/trades_aplus.json"
+MK = [s for s in ["QQQ", "GLD", "USO", "SPY", "IWM", "DIA", "SLV"] if os.path.exists(f"data/bars2_{s}.json")]
+STR = ["orb15", "bb_mr"]
+if os.path.exists(CACHE):
+    T = json.load(open(CACHE))
+else:
+    print("Running the bot on 2 years of prices (10-20 minutes, only the first time)...", flush=True)
+    m.RISK_DOLLARS = BASE; m.STRATS = STR; T = []
+    for s in MK:
+        B = json.load(open(f"data/bars2_{s}.json")); cx = m.Ctx(s, record=False)
+        for b in B:
+            cx.process(b)
+        T += [{k: t.get(k) for k in ("strat", "sym", "date", "t_fill", "t_exit", "pnl", "R", "side", "f")} for tr in cx.traders for t in tr.trades]
+        del B; print(f"  {s} done", flush=True)
+    json.dump(T, open(CACHE, "w"))
+print(f"{len(T)} trades total (2025 + 2026)", flush=True)
+
+def aplus(trades, need, min_n=20, lookback=150):
+    """A+ only: every condition this trade is in must have been profitable lately (avg R > 0),
+    and together they must average at least `need` R. Uses only trades already closed."""
+    order = sorted(trades, key=lambda t: t["t_fill"]); exits = sorted(trades, key=lambda t: t["t_exit"])
+    hist, j, out = {}, 0, []
+    for t in order:
+        while j < len(exits) and exits[j]["t_exit"] <= t["t_fill"]:
+            e = exits[j]; j += 1
+            for d in m.DIMS:
+                hist.setdefault((d, (e.get("f") or {}).get(d)), []).append(e["R"])
+        sc = [sum(h) / len(h) for d in m.DIMS for h in [hist.get((d, (t.get("f") or {}).get(d)), [])[-lookback:]] if len(h) >= min_n]
+        if len(sc) >= 3 and min(sc) > 0 and sum(sc) / len(sc) >= need:
+            out.append(t)
+    return out
+
+def both(trades):
+    a = {id(t) for t in m.adaptive_pick(trades)}
+    return [t for t in m.meta_pick(trades) if id(t) in a]
+
+FILTERS = {
+    "no filter": lambda L: L,
+    "conditions > 0": m.adaptive_pick,
+    "AI model": m.meta_pick,
+    "conditions + AI": both,
+    "A+ (avg ≥ +0.10R)": lambda L: aplus(L, 0.10),
+    "A+ (avg ≥ +0.20R)": lambda L: aplus(L, 0.20),
+    "A+ (avg ≥ +0.30R)": lambda L: aplus(L, 0.30),
+}
+
+def day_pnl(trades, scale, one_loss):
+    closed = []
+    for t in sorted(trades, key=lambda t: t["t_fill"]):
+        done = [c for c in closed if c["t_exit"] <= t["t_fill"]]
+        if sum(c["pnl"] * scale for c in done) <= -1200: continue
+        if one_loss and any(c["pnl"] < 0 for c in done): continue
+        closed.append(t)
+    return max(sum(c["pnl"] * scale for c in closed), -1200.0), closed
+
+def evaluate(daily):
+    eq = peak = 0.0
+    for i, d in enumerate(daily, 1):
+        eq += d
+        if eq >= 3000: return "pass"
+        peak = max(peak, eq)
+        if eq <= min(peak - 2000, 100): return "blow"
+    return "open"
+
+random.seed(7)
+DAYS = sorted({t["date"] for t in T if t["date"] >= YEAR}); MID = DAYS[len(DAYS) // 2]
+print(f"\n2026 scored: {DAYS[0]} to {DAYS[-1]} · filters learned only from trades that had already closed\n")
+print(f"{'setup / filter':50} {'risk':>5} {'trades':>6} {'win%':>5} {'avg R':>6} {'1st½ R':>7} {'2nd½ R':>7} {'2026 $':>8}  {'pass':>5} {'blow':>5}  real-order pass/blow")
+for name, ss in {"orb15": ["orb15"], "bb_mr": ["bb_mr"], "orb15 + bb_mr": ["orb15", "bb_mr"]}.items():
+    for fn, F in FILTERS.items():
+        keep = []
+        for s in ss:                                   # each strategy learns from its own history
+            keep += [t for t in F([t for t in T if t["strat"] == s]) if t["date"] >= YEAR]
+        for one_loss in (False, True):
+            if one_loss and fn not in ("no filter", "A+ (avg ≥ +0.20R)", "conditions + AI"): continue
+            for risk in (350, 500):
+                sc = risk / BASE
+                res = [day_pnl([t for t in keep if t["date"] == d], sc, one_loss) for d in DAYS]
+                daily = [r[0] for r in res]; took = [t for r in res for t in r[1]]
+                if not took:
+                    print(f"{name + ' · ' + fn:50} ${risk:4}   no trades"); continue
+                h1 = [t["R"] for t in took if t["date"] < MID]; h2 = [t["R"] for t in took if t["date"] >= MID]
+                avg = lambda v: sum(v) / len(v) if v else 0.0
+                R = [evaluate(random.sample(daily, len(daily))) for _ in range(3000)]
+                S = [evaluate(daily[i:]) for i in range(len(daily))]
+                lab = name + " · " + fn + (" · stop after 1st loss" if one_loss else "")
+                print(f"{lab[:50]:50} ${risk:4} {len(took):6} {sum(t['pnl'] > 0 for t in took)/len(took)*100:4.0f}% {avg([t['R'] for t in took]):+6.2f} {avg(h1):+7.2f} {avg(h2):+7.2f} {sum(daily):+8.0f}  "
+                      f"{R.count('pass')/len(R)*100:4.0f}% {R.count('blow')/len(R)*100:4.0f}%   {S.count('pass')/len(S)*100:3.0f}% / {S.count('blow')/len(S)*100:3.0f}%", flush=True)
+    print()
+print("trades/win%/avg R = 2026 trades the filter let through. 1st½ / 2nd½ = avg R in each half of 2026 (both should be +).")
+print("pass/blow = 3,000 reshuffled day orders. real-order = starting an eval on each 2026 day.")
+print("A filter is real only if: avg R is + in BOTH halves, pass beats blow in BOTH columns, and the")
+print("three A+ levels agree (if only one level works, it's luck, not an edge).")
