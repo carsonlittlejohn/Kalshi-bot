@@ -49,6 +49,8 @@ SYMBOLS        = [s.strip().upper() for s in env("SYMBOLS", "QQQ,GLD,USO").split
 LUCID_PLAN     = env("LUCID_PLAN", "pro")
 RISK_DOLLARS   = env("RISK_DOLLARS", 350.0)
 STRATS         = [s.strip() for s in env("STRATS", "sweep_pd,tjr,silver_bul,ifvg,orb5,orb15,vwap_pb,sci_trend,gap_go,ema_cross,rsi2_mr,bb_mr,last30,noise_mom,tjr_rules").split(",") if s.strip()]
+STRATS_OFF     = [s.strip() for s in env("STRATS_OFF", "ifvg,sci_trend,gap_go,vwap_pb,noise_mom,rsi2_mr,silver_bul,last30,tjr").split(",") if s.strip()]
+STRATS         = [s for s in STRATS if s not in STRATS_OFF]   # turned off: lost on full data on Dec 3 (STRATS_OFF="" turns them back on)
 SWEEP_RR       = env("SWEEP_RR", 2.0)          # sweep_pd target in R
 SWEEP_BE       = env("SWEEP_BE", 1)            # sweep_pd: 1 = move stop to break-even after break of structure
 ORB5_RR        = env("ORB5_RR", 10.0)          # orb5 target in R (else exits at day end)
@@ -1134,6 +1136,74 @@ def live_loop(hist):
                 STATUS["error"] = f"{sym}: {ex}"
         time.sleep(20)
 
+# ============================ nightly full-data check ============================
+FULL_FILE = os.path.join(DATA, "lab_fulldata.json")
+FULL = {}                     # date -> list of trades the bot makes on that day's full (SIP) data
+
+def save_full():
+    with open(FULL_FILE, "w") as f:
+        json.dump(FULL, f)
+
+def replay_full(day):
+    """Re-trade one finished day on full market data (SIP) with the bot's own code, 45 trading days of warm-up.
+    The live paper trades are NOT changed; this is stored next to them for comparison."""
+    out = []
+    for sym in SYMBOLS:
+        B = load_history(sym)                       # tops up the saved full-data bars and returns them
+        days = sorted({et_date(b[0]) for b in B if RTH_A <= et_min(b[0]) < RTH_B})
+        if day not in days:
+            continue
+        i = days.index(day)
+        start = days[max(0, i - 45)]
+        cx = Ctx(sym, record=False)
+        for b in B:
+            if start <= et_date(b[0]) <= day:
+                cx.process(b)
+        out += [{k: t[k] for k in ("strat", "sym", "side", "t_fill", "t_exit", "date", "R", "pnl")}
+                for tr in cx.traders for t in tr.trades if t["date"] == day]
+        del B
+    return out
+
+def full_loop():
+    global FULL
+    try:
+        with open(FULL_FILE) as f:
+            FULL = json.load(f)
+    except Exception:
+        FULL = {}
+    while STATUS["live"] != "running":
+        time.sleep(30)
+    while True:
+        try:
+            now = datetime.now(ET)
+            today = now.strftime("%Y-%m-%d")
+            done_today = now.weekday() < 5 and now.hour * 60 + now.minute >= 16 * 60 + 20
+            with lock:
+                live_days = sorted({t["date"] for t in LIVE["trades"]})
+            todo = [d for d in live_days if d not in FULL and (d < today or done_today)]
+            if done_today and today not in FULL:
+                todo.append(today)
+            for d in sorted(set(todo))[-15:]:
+                STATUS["full"] = f"checking {d} on full data..."
+                FULL[d] = replay_full(d)
+                save_full()
+            STATUS["full"] = f"last checked {max(FULL) if FULL else '–'}"
+        except Exception as ex:
+            STATUS["full"] = f"full-data check error: {ex}"
+        time.sleep(300)
+
+def full_compare(trades):
+    """Per strategy, on the days that have been checked: what live paper says vs what full data says."""
+    days = set(FULL)
+    rows = []
+    for k in STRATS:
+        lv = [t for t in trades if t["strat"] == k and t["date"] in days]
+        fd = [t for d in days for t in FULL[d] if t["strat"] == k]
+        if lv or fd:
+            rows.append({"strat": k, "live_n": len(lv), "live_w": sum(t["pnl"] > 0 for t in lv), "live_pnl": sum(t["pnl"] for t in lv),
+                         "full_n": len(fd), "full_w": sum(t["pnl"] > 0 for t in fd), "full_pnl": sum(t["pnl"] for t in fd)})
+    return {"days": sorted(days), "rows": rows}
+
 def main_job():
     while True:
         try:
@@ -1143,6 +1213,7 @@ def main_job():
             STATUS["backtest"] = f"error: {ex} (retrying in 5 min)"
             time.sleep(300)
     threading.Thread(target=live_loop, args=(hist,), daemon=True).start()
+    threading.Thread(target=full_loop, daemon=True).start()
     while True:
         time.sleep(86400)
         try:
@@ -1237,7 +1308,8 @@ def snapshot():
         except Exception:
             research = None
         accounts = [run_account(a, trades) for a in ACCOUNTS]
-        return {"accounts": accounts, "research": research, "status": STATUS, "plan": PLAN, "risk": RISK_DOLLARS, "symbols": SYMBOLS, "prices": prices,
+        full = full_compare(trades)
+        return {"full": full, "accounts": accounts, "research": research, "status": STATUS, "plan": PLAN, "risk": RISK_DOLLARS, "symbols": SYMBOLS, "prices": prices,
                 "now": now_rows, "live": live, "recent": trades[-25:][::-1], "bt": BT}
 
 
@@ -1444,6 +1516,7 @@ canvas{width:100%;display:block;height:46px;margin-top:6px}
 <div class="p"><h3>LIVE LUCID PAPER ACCOUNTS · $50K LUCIDPRO EVALUATIONS</h3><div id="ac"></div></div>
 <div class="p"><h3>NIGHTLY RESEARCH · BEST SETUP FOR LUCID</h3><div id="rs" class="mute">Runs every weekday at 6:30 PM ET. No results yet.</div><div class="tw"><table id="rt"></table></div></div>
 <div class="p"><h3>LIVE PAPER RESULTS BY STRATEGY</h3><div class="tw"><table id="lv"></table></div></div>
+<div class="p"><h3>LIVE FEED vs FULL DATA · CHECKED EVERY EVENING</h3><div id="fdn" class="mute" style="margin-bottom:6px"></div><div class="tw"><table id="fd"></table></div></div>
 <div class="p"><h3>LATEST LIVE PAPER TRADES</h3><div class="tw"><table id="lt"></table></div></div>
 </div>
 <script>
@@ -1540,7 +1613,13 @@ function fx(S){const now=(S.now||[]).filter(r=>String(r.state).startsWith('IN TR
   cap(`OUT · ${w?'WIN':'LOSS'} ${(t.pnl||0)>=0?'+':'−'}$${Math.abs(t.pnl||0).toFixed(0)} · ${t.strat} · ${t.sym}`);
   if(w)[660,880,1100].forEach((f,i)=>setTimeout(()=>tone(f,.18),i*110));else tone(220,.35,'sawtooth')});
  const live=new Set(now.map(oid));[...ORB.open].forEach(id=>{if(!live.has(id)&&ORB.comets[id]&&ORB.comets[id].ph!=='out'){outComet(id,'#94a3b8');ORB.open.delete(id)}})}
-async function poll(){try{S=await (await fetch('/api/state',{cache:'no-store'})).json();render();research(S.research);accounts(S.accounts);try{fx(S)}catch(e){}}catch(e){$('er').textContent='Bot not reachable. Is the service running?'}}
+function fullTab(F,st){if(!F)return;const r=F.rows||[];
+ $('fdn').textContent=(st&&st.full?st.full+' · ':'')+(F.days.length?`${F.days.length} day(s) checked. The live bot uses the free IEX feed (a slice of trades); full data (SIP) is every trade, closest to real futures. Trust the full-data column.`:'Runs at 4:20 PM ET each weekday. No days checked yet.');
+ if(!r.length){$('fd').innerHTML='';return}
+ const c=v=>`<td style="color:${v>=0?'#22c55e':'#ef4444'}">${usd(v)}</td>`;
+ $('fd').innerHTML='<tr class="mute"><td>strategy</td><td>live W-L</td><td>live $</td><td>full W-L</td><td>full data $</td><td>difference</td></tr>'+r.map(x=>`<tr><td>${esc(x.strat)}</td><td>${x.live_w}-${x.live_n-x.live_w}</td>${c(x.live_pnl)}<td>${x.full_w}-${x.full_n-x.full_w}</td>${c(x.full_pnl)}${c(x.full_pnl-x.live_pnl)}</tr>`).join('')+
+ (()=>{const L=r.reduce((a,x)=>a+x.live_pnl,0),Fp=r.reduce((a,x)=>a+x.full_pnl,0);return `<tr style="font-weight:700"><td>total</td><td></td>${c(L)}<td></td>${c(Fp)}${c(Fp-L)}</tr>`})()}
+async function poll(){try{S=await (await fetch('/api/state',{cache:'no-store'})).json();render();research(S.research);accounts(S.accounts);try{fullTab(S.full,S.status)}catch(e){}try{fx(S)}catch(e){}}catch(e){$('er').textContent='Bot not reachable. Is the service running?'}}
 poll();setInterval(poll,15000);
 }
 </script></body></html>"""

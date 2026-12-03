@@ -1,0 +1,130 @@
+# Stress test: today's winners (sweep_pd, orb5, orb15, ema_cross, bb_mr) trade on MADE-UP markets
+# built to attack them: opening-range fakeouts, liquidity sweeps of yesterday's / premarket highs and lows,
+# stop-hunt wicks, trend days, chop days, news spikes. The bot's own code trades them minute by minute.
+# 5 different random markets per scenario (300 days each, first 45 = warm-up). $350 risk, fees + slippage included.
+# Usage: python3 stress_test.py          (takes a few minutes; does NOT touch the live bot or its data)
+import math, random, sys
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+sys.path.insert(0, "/opt/kalshi"); sys.path.insert(0, ".")
+import smc_bot as m
+ET = ZoneInfo("America/New_York")
+WIN = ["sweep_pd", "orb5", "orb15", "ema_cross", "bb_mr"]
+m.STRATS = WIN; m.RISK_DOLLARS = 350.0
+DAYS, WARM, SEEDS, SYM = 300, 45, 5, "QQQ"
+
+def make_market(scenario, seed):
+    """Minute bars 4:00 AM-4:00 PM ET. Each day can carry 'events' that steer price toward a level, then away."""
+    rnd = random.Random(seed)
+    bars, p, d = [], 500.0, datetime(2025, 1, 6, tzinfo=ET)
+    pdh = pdl = None
+    n = 0
+    while n < DAYS:
+        if d.weekday() >= 5:
+            d += timedelta(days=1); continue
+        n += 1
+        kind = scenario
+        if scenario == "everything mixed":
+            kind = rnd.choice(["plain random", "fakeouts", "sweeps", "stop hunts", "trend days", "chop days", "news spikes"])
+        vol = rnd.uniform(0.6, 1.6)
+        t0 = d.replace(hour=4, minute=0).timestamp()
+        p *= 1 + rnd.gauss(0, 0.004)                       # overnight gap
+        pmh = pml = None; orh = orl = None; op = None
+        plan = []                                          # (start_minute_of_RTH, fn(levels)->target, minutes)
+        spikes = set()
+        up = rnd.random() < 0.5
+        if kind == "fakeouts":
+            if rnd.random() < 0.85:
+                plan += [(16, lambda L, u=up: (L["orh"] * 1.0015) if u else (L["orl"] * 0.9985), 8),
+                         (26, lambda L, u=up: (L["orl"] * 0.998) if u else (L["orh"] * 1.002), 40)]
+        if kind == "sweeps":
+            if rnd.random() < 0.85:
+                st = rnd.randint(20, 150)
+                use_pm = rnd.random() < 0.4
+                lvl = (lambda L, u=up, pm=use_pm: (L["pmh"] if pm else L["pdh"]) if u else (L["pml"] if pm else L["pdl"]))
+                plan += [(st, lambda L, u=up, f=lvl: f(L) * (1.0012 if u else 0.9988), 12),
+                         (st + 13, lambda L, u=up, f=lvl: f(L) * (0.992 if u else 1.008), 50)]
+        if kind == "stop hunts" or (scenario == "everything mixed" and rnd.random() < 0.3):
+            spikes = {rnd.randint(330, 715) for _ in range(rnd.randint(3, 8))}
+        trend = (rnd.choice([-1, 1]) * rnd.uniform(0.006, 0.015) / 390) if kind == "trend days" else 0.0
+        chop = kind == "chop days"
+        news = rnd.randint(360, 690) if kind == "news spikes" else None
+        act = None
+        for k in range(720):
+            t = t0 + k * 60
+            r = k - 330
+            sig = (0.00025 if k < 330 else 0.0008 * (1.6 if r < 30 else 1.0)) * vol
+            ret = rnd.gauss(0, sig)
+            if r >= 0:
+                ret += trend
+                if chop and op:
+                    ret += -0.04 * (p / op - 1)
+                for st, fn, mins in plan:
+                    if r == st:
+                        L = {"orh": orh or p, "orl": orl or p, "pdh": pdh or p * 1.005, "pdl": pdl or p * 0.995,
+                             "pmh": pmh or p * 1.003, "pml": pml or p * 0.997}
+                        act = [fn(L), mins]
+                if act and act[1] > 0:
+                    ret += (act[0] / p - 1) / act[1]
+                    act[1] -= 1
+                if news and r == news - 330:
+                    ret += rnd.choice([-1, 1]) * rnd.uniform(0.005, 0.012)
+            o = p
+            p = o * (1 + ret)
+            h = max(o, p) * (1 + abs(rnd.gauss(0, sig / 2)))
+            l = min(o, p) * (1 - abs(rnd.gauss(0, sig / 2)))
+            if k in spikes:
+                w = rnd.uniform(0.003, 0.006)
+                if rnd.random() < 0.5: h = max(h, p * (1 + w))
+                else: l = min(l, p * (1 - w))
+            v = int(rnd.uniform(500, 1500) * (3 if 330 <= k < 360 else 1) * (0.2 if k < 330 else 1))
+            bars.append([t, round(o, 3), round(h, 3), round(l, 3), round(p, 3), v])
+            if k < 330:
+                pmh = h if pmh is None else max(pmh, h); pml = l if pml is None else min(pml, l)
+            else:
+                if op is None: op = o
+                if r < 15:
+                    orh = h if orh is None else max(orh, h); orl = l if orl is None else min(orl, l)
+        day_bars = bars[-390:]
+        pdh, pdl = max(b[2] for b in day_bars), min(b[3] for b in day_bars)
+        d += timedelta(days=1)
+    return bars
+
+SCEN = ["plain random", "fakeouts", "sweeps", "stop hunts", "trend days", "chop days", "news spikes", "everything mixed"]
+res = {}
+for sc in SCEN:
+    for seed in range(SEEDS):
+        B = make_market(sc, 1000 * SCEN.index(sc) + seed)
+        days = sorted({m.et_date(b[0]) for b in B})
+        cut = days[WARM]
+        cx = m.Ctx(SYM, record=False)
+        for b in B:
+            cx.process(b)
+        for tr in cx.traders:
+            T = [t for t in tr.trades if t["date"] >= cut]
+            res.setdefault((sc, tr.st.name), []).append(T)
+    print(f"  {sc} done", flush=True)
+
+print(f"\nStress test · {SEEDS} made-up markets per scenario · {DAYS - WARM} scored days each · ${m.RISK_DOLLARS:.0f} risk\n")
+for st in WIN:
+    print(f"{st}")
+    print(f"  {'scenario':18} {'trades':>6} {'win%':>5} {'avg R':>6} {'$ per market':>13} {'markets +':>9}  vs plain random")
+    base = None
+    for sc in SCEN:
+        runs = res[(sc, st)]
+        T = [t for r in runs for t in r]
+        if not T:
+            print(f"  {sc:18} {'no trades':>6}"); continue
+        avgR = sum(t["R"] for t in T) / len(T)
+        per = sum(t["pnl"] for t in T) / len(runs)
+        pos = sum(sum(t["pnl"] for t in r) > 0 for r in runs)
+        if sc == "plain random": base = avgR
+        vs = "" if base is None or sc == "plain random" else f"{avgR - base:+.2f}R"
+        print(f"  {sc:18} {len(T)/len(runs):6.0f} {sum(t['pnl'] > 0 for t in T)/len(T)*100:4.0f}% {avgR:+6.2f} {per:+13.0f} {pos:>6}/{len(runs)}   {vs}")
+    print()
+print("How to read it:")
+print(" - 'plain random' has NO patterns, so any strategy should lose a little there (fees). That's the baseline.")
+print(" - 'vs plain random' = how much better/worse the strategy does when that trap is in the market.")
+print(" - Big negative = that trap eats the strategy (e.g. fakeouts vs breakout strategies). Big positive = it feeds on it.")
+print(" - 'markets +' = in how many of the 5 made-up markets it made money (5/5 = consistent).")
+print(" - Made-up markets test how a strategy BEHAVES under traps. They can't prove a real edge; real data does that.")
