@@ -488,6 +488,7 @@ canvas{width:100%;display:block}
 <div class="err" id="er"></div>
 <main>
 <div>
+<div class="p" id="orbp"><h3>BOT CORE</h3><canvas id="orb" style="width:100%;height:320px;display:block"></canvas><div id="orbcap" class="mute" style="text-align:center;min-height:1.4em;font-size:13px"></div></div>
 <div class="p"><h3>THIS WINDOW · BTC vs TARGET</h3><canvas id="ch" height="260"></canvas></div>
 <div class="p"><h3>PAPER BOT · <span id="pc"></span> CONTRACTS PER TRADE · REAL ASK + REAL FEES</h3><div class="tw"><table id="pt"></table></div>
 <div class="mute" style="font-size:11px;margin-top:6px">¢/contract is profit per contract after fees. A strategy needs hundreds of trades with a positive number before it means anything.</div>
@@ -509,6 +510,7 @@ const $=id=>document.getElementById(id);
 const usd=v=>v==null?'–':'$'+v.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
 const sgn=v=>v==null?'–':(v>=0?'+':'-')+'$'+Math.abs(v).toFixed(2);
 const cls=v=>v==null?'':v>=0?'up':'dn';
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const hm=t=>new Date(t*1000).toLocaleTimeString('en-US',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit',hour12:false});
 let S=null;
 function fit(c){const r=devicePixelRatio||1,w=c.clientWidth,h=c.height/(c._r||1);c._r=r;c.width=w*r;c.height=h*r;const x=c.getContext('2d');x.setTransform(r,0,0,r,0,0);return[x,w,h]}
@@ -559,7 +561,56 @@ function render(){if(!S)return;const m=S.market,st=S.stats;
  chart();ring()}
 function clock(){$('et').textContent=new Date().toLocaleTimeString('en-US',{timeZone:'America/New_York',hour12:false});
  if(S&&S.market&&S.market.close){const s=Math.max(0,Math.round(S.market.close-Date.now()/1000));$('cd').textContent=String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')}}
-async function poll(){try{const r=await fetch('/api/state',{cache:'no-store'});S=await r.json();render()}catch(e){$('lv').className='live off';$('er').textContent='Recorder not reachable. Is the script still running?'}}
+// ---------- BOT CORE: a spinning orb; comets fly in when the bot enters, orbit while open, fly out when settled ----------
+const ORB={c:null,x:null,W:0,H:0,a:0,comets:{},pts:[],ring:[],sound:false,calm:matchMedia('(prefers-reduced-motion: reduce)').matches,seen:null,res:{}};
+(()=>{const b=document.createElement('button');b.id='fxs';b.type='button';b.textContent='sound: off';
+ b.style.cssText='position:fixed;right:10px;bottom:10px;z-index:51;background:#0b1118;color:#8aa0b4;border:1px solid #1c2430;border-radius:10px;padding:8px 12px;font:12px ui-monospace,monospace';
+ b.onclick=()=>{ORB.sound=!ORB.sound;b.textContent='sound: '+(ORB.sound?'on':'off');if(ORB.sound)tone(660,.08)};document.body.appendChild(b);
+ const N=520,g=Math.PI*(3-Math.sqrt(5));for(let i=0;i<N;i++){const y=1-2*(i+.5)/N,r=Math.sqrt(1-y*y),t=g*i;ORB.pts.push([Math.cos(t)*r,y,Math.sin(t)*r])}
+ for(let i=0;i<90;i++){const t=i/90*Math.PI*2;ORB.ring.push([Math.cos(t)*1.55,0,Math.sin(t)*1.55])}})();
+let AC=null;function tone(f,d,type){if(!ORB.sound)return;try{AC=AC||new (window.AudioContext||window.webkitAudioContext)();const o=AC.createOscillator(),g=AC.createGain();o.type=type||'sine';o.frequency.value=f;
+ g.gain.setValueAtTime(.1,AC.currentTime);g.gain.exponentialRampToValueAtTime(.001,AC.currentTime+d);o.connect(g).connect(AC.destination);o.start();o.stop(AC.currentTime+d)}catch(e){}}
+function orbSize(){const c=$('orb');if(!c)return false;const r=devicePixelRatio||1;ORB.W=c.clientWidth;ORB.H=c.clientHeight;c.width=ORB.W*r;c.height=ORB.H*r;ORB.c=c;ORB.x=c.getContext('2d');ORB.x.setTransform(r,0,0,r,0,0);return true}
+function rot(p,a,tilt){const ca=Math.cos(a),sa=Math.sin(a);let x=p[0]*ca-p[2]*sa,z=p[0]*sa+p[2]*ca,y=p[1];const ct=Math.cos(tilt),st=Math.sin(tilt);return [x,y*ct-z*st,y*st+z*ct]}
+function proj(p,R){const F=4.2,k=F/(F+p[2]);return [ORB.W/2+p[0]*R*k,ORB.H/2+p[1]*R*k,k]}
+function addComet(id,col,label,open){const a=Math.random()*Math.PI*2,e=(Math.random()-.5)*1.2;
+ ORB.comets[id]={id,col,label,ph:open?'orbit':'in',t:0,ang:a,inc:(Math.random()-.5)*1.1,spd:.018+Math.random()*.012,rad:open?1.75:3.4,trail:[],pos:[Math.cos(a)*3.4,e,Math.sin(a)*3.4]}}
+function outComet(id,col){const k=ORB.comets[id];if(k){k.ph='out';k.col=col;k.t=0}else{addComet(id,col,'',true);ORB.comets[id].ph='out'}}
+function orbFrame(){if(!ORB.x&&!orbSize()){requestAnimationFrame(orbFrame);return}const x=ORB.x,W=ORB.W,H=ORB.H,R=Math.min(W,H)*.26;
+ x.clearRect(0,0,W,H);ORB.a+=ORB.calm?.002:.006;const tilt=.35;
+ const pulse=1+.04*Math.sin(Date.now()/600),cg=x.createRadialGradient(W/2,H/2,0,W/2,H/2,R*1.5*pulse);
+ cg.addColorStop(0,'rgba(94,234,212,.55)');cg.addColorStop(.35,'rgba(94,234,212,.16)');cg.addColorStop(1,'rgba(94,234,212,0)');x.fillStyle=cg;x.fillRect(0,0,W,H);
+ const P=ORB.pts.map(p=>rot(p,ORB.a,tilt)).sort((a,b)=>b[2]-a[2]);
+ P.forEach(p=>{const q=proj(p,R),f=(1-p[2])/2;x.fillStyle=`rgba(${Math.round(120+100*f)},${Math.round(200+40*f)},${Math.round(220+20*f)},${.15+.75*f})`;x.beginPath();x.arc(q[0],q[1],(.6+1.4*f)*q[2],0,7);x.fill()});
+ x.strokeStyle='rgba(94,234,212,.35)';x.lineWidth=1;x.beginPath();ORB.ring.forEach((p,i)=>{const q=proj(rot(p,-ORB.a*1.6,tilt+.25),R);i?x.lineTo(q[0],q[1]):x.moveTo(q[0],q[1])});x.closePath();x.stroke();
+ const core=x.createRadialGradient(W/2,H/2,0,W/2,H/2,R*.45);core.addColorStop(0,'rgba(230,255,250,.9)');core.addColorStop(1,'rgba(94,234,212,0)');x.fillStyle=core;x.beginPath();x.arc(W/2,H/2,R*.45,0,7);x.fill();
+ Object.values(ORB.comets).forEach(k=>{k.t++;
+  if(k.ph==='in'){k.rad+=(1.75-k.rad)*.06;k.ang+=.05;if(Math.abs(k.rad-1.75)<.03)k.ph='orbit'}
+  else if(k.ph==='orbit'){k.ang+=k.spd}
+  else{k.rad+=.09+k.t*.004;k.ang+=.01}
+  const p=[Math.cos(k.ang)*k.rad,Math.sin(k.ang)*k.rad*Math.sin(k.inc),Math.sin(k.ang)*k.rad*Math.cos(k.inc)];k.pos=rot(p,ORB.a*.3,tilt);
+  const q=proj(k.pos,R);k.trail.push(q);if(k.trail.length>22)k.trail.shift();
+  for(let i=1;i<k.trail.length;i++){const a=k.trail[i-1],b=k.trail[i];x.strokeStyle=k.col;x.globalAlpha=i/k.trail.length*.8;x.lineWidth=(1+i/k.trail.length*5)*q[2];x.beginPath();x.moveTo(a[0],a[1]);x.lineTo(b[0],b[1]);x.stroke()}
+  x.globalAlpha=1;const hg=x.createRadialGradient(q[0],q[1],0,q[0],q[1],12*q[2]);hg.addColorStop(0,'#fff');hg.addColorStop(.3,k.col);hg.addColorStop(1,'rgba(0,0,0,0)');x.fillStyle=hg;x.beginPath();x.arc(q[0],q[1],12*q[2],0,7);x.fill();
+  if(k.ph==='out'&&k.rad>5)delete ORB.comets[k.id]});
+ x.globalAlpha=1;requestAnimationFrame(orbFrame)}
+addEventListener('resize',orbSize);requestAnimationFrame(orbFrame);
+function fx(S){const R=(S.paper.recent||[]).concat(S.live&&S.live.on?(S.live.recent||[]).map(t=>Object.assign({},t,{live:1})):[]);
+ const gid=t=>(t.live?'L':'P')+t.ticker+t.time,key=t=>gid(t)+t.strategy,G={};R.forEach(t=>{(G[gid(t)]=G[gid(t)]||[]).push(t)});
+ const cap=s=>{const c=$('orbcap');if(c)c.textContent=s};
+ if(ORB.seen===null){ORB.seen=new Set(R.map(key));R.forEach(t=>ORB.res[key(t)]=t.result);
+  Object.entries(G).forEach(([g,L])=>{if(L.some(t=>!t.result)){const t=L[0];addComet(g,t.live?'#facc15':t.side==='yes'?'#22c55e':'#ef4444',L.map(z=>z.strategy).join(' · '),true)}});
+  cap(Object.keys(ORB.comets).length?'Comets orbiting = trades open right now.':'Waiting for the next trade. A comet flies in when the bot enters.');return}
+ Object.entries(G).forEach(([g,L])=>{const t=L[0],up=t.side==='yes',fresh=L.filter(z=>!ORB.seen.has(key(z)));
+  if(fresh.length&&!ORB.comets[g]&&!t.result){addComet(g,t.live?'#facc15':up?'#22c55e':'#ef4444',L.map(z=>z.strategy).join(' · '),false);
+   cap(`IN · ${L.map(z=>z.strategy).join(' · ')} · ${up?'▲ UP':'▼ DOWN'} @ ${Math.round(t.price)}¢ · ${t.contracts} contracts${t.live?' · REAL MONEY':''}`);tone(520,.12,'triangle');setTimeout(()=>tone(780,.16,'triangle'),120)}
+  L.forEach(z=>ORB.seen.add(key(z)));
+  const newly=L.filter(z=>z.result&&!ORB.res[key(z)]);
+  if(newly.length){const w=newly[0].result==='win',sum=newly.reduce((a,z)=>a+(z.pnl||0),0);outComet(g,t.live?'#facc15':w?'#22c55e':'#ef4444');
+   cap(`OUT · ${w?'WIN':newly[0].result==='cut'?'CUT':'LOSS'} ${sum>=0?'+':'−'}$${Math.abs(sum).toFixed(2)} · ${newly.map(z=>z.strategy).join(' · ')}`);
+   if(w)[660,880,1100].forEach((f,i)=>setTimeout(()=>tone(f,.18),i*110));else tone(220,.35,'sawtooth')}
+  L.forEach(z=>ORB.res[key(z)]=z.result)})}
+async function poll(){try{const r=await fetch('/api/state',{cache:'no-store'});S=await r.json();render();try{fx(S)}catch(e){}}catch(e){$('lv').className='live off';$('er').textContent='Recorder not reachable. Is the script still running?'}}
 poll();setInterval(poll,3000);setInterval(clock,1000);addEventListener('resize',()=>{chart();ring()});
 }
 </script></body></html>"""
