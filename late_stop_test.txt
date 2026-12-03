@@ -1,0 +1,70 @@
+# Can a stop-loss shrink late_leader's losses without killing its wins?
+# Uses the 4-month backfill cache. Entry exactly as live late_leader (2-4 min left, BTC 0.10%+ past target,
+# pay the ask 60-88c). After entry, each later minute checks our side's BID; if it falls to the stop level,
+# we SELL at that bid and pay the taker fee again. Otherwise hold to settlement.
+import json, math, os, datetime as dt
+HERE = "/opt/kalshi" if os.path.exists("/opt/kalshi/data") else "."
+C = os.path.join(HERE, "data", "backfill")
+markets = json.load(open(os.path.join(C, "markets.json")))
+btc = {int(k): v for k, v in json.load(open(os.path.join(C, "btc_1m.json"))).items()}
+
+def fee_c(c, n=100):
+    p = c / 100
+    return math.ceil(round(0.07 * n * p * (1 - p) * 100, 6)) / n
+
+STOPS = {"no stop (live)": None, "sell if bid <= 60c": ("abs", 60), "sell if bid <= 50c": ("abs", 50),
+         "sell if bid <= 40c": ("abs", 40), "sell if bid <= 30c": ("abs", 30),
+         "sell if -20c from entry": ("rel", 20), "sell if -30c from entry": ("rel", 30)}
+res = {k: [] for k in STOPS}
+for tk, m in markets.items():
+    f = os.path.join(C, "candles", tk + ".json")
+    if not os.path.exists(f):
+        continue
+    q, yb, ya = [], None, None
+    for t, b, a in sorted(json.load(open(f))):
+        yb = b if b is not None else yb; ya = a if a is not None else ya
+        q.append((t, yb, ya))
+    entry = None
+    for i, (t, b, a) in enumerate(q):
+        p = btc.get(t - 60); secs = m["close"] - t
+        if p is None or a is None or b is None or not 120 <= secs <= 240:
+            continue
+        d = (p - m["target"]) / m["target"] * 100
+        if abs(d) < 0.10:
+            continue
+        side = "yes" if d > 0 else "no"
+        ask = round(a if side == "yes" else 100 - b)
+        if 60 <= ask <= 88:
+            entry = (i, side, ask); break
+    if not entry:
+        continue
+    i, side, px = entry
+    win = m["result"] == side
+    for k, st in STOPS.items():
+        out = (100 if win else 0) - px - fee_c(px); how = "win" if win else "loss"
+        if st:
+            lvl = st[1] if st[0] == "abs" else px - st[1]
+            for t, b, a in q[i + 1:]:
+                if m["close"] - t < 15:
+                    break
+                bid = b if side == "yes" else (100 - a if a is not None else None)
+                if bid is not None and bid <= lvl:
+                    bid = max(1, round(bid))
+                    out = bid - px - fee_c(px) - fee_c(bid); how = "cut"; break
+        res[k].append({"close": m["close"], "pc": out, "how": how, "won_anyway": how == "cut" and win})
+
+avg = lambda L: sum(x["pc"] for x in L) / len(L) if L else float("nan")
+mon = lambda x: dt.datetime.fromtimestamp(x["close"]).strftime("%y-%m")
+base = res["no stop (live)"]
+print(f"late_leader: {len(base)} trades · {dt.datetime.fromtimestamp(min(x['close'] for x in base)):%b %d} to {dt.datetime.fromtimestamp(max(x['close'] for x in base)):%b %d}\n")
+print(f"{'stop rule':24} {'c/contract':>10} {'worst loss':>10} {'cut':>5} {'cut but would have WON':>23}")
+for k, L in res.items():
+    cuts = sum(x["how"] == "cut" for x in L); wa = sum(x["won_anyway"] for x in L)
+    print(f"{k:24} {avg(L):+9.1f}c {min(x['pc'] for x in L):+9.0f}c {cuts:5} {wa:12}")
+print("\nmonth by month (c/contract):")
+months = sorted({mon(x) for x in base})
+print(f"{'':24} " + " ".join(f"{mm:>6}" for mm in months))
+for k, L in res.items():
+    print(f"{k:24} " + " ".join(f"{avg([x for x in L if mon(x) == mm]):+6.1f}" for mm in months))
+print("\nc/contract = average profit per contract after all fees (= $ per trade at 100 contracts).")
+print("A stop only helps if c/contract goes UP. 'cut but would have WON' = winners the stop threw away.")
