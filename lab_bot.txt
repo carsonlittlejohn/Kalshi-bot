@@ -405,6 +405,7 @@ class Trader:
               "src": p.get("src", ""), "t_fill": p["t_fill"], "t_exit": t, "date": et_date(t),
               "entry": round(p["entry"] * s, 3), "stop0": round((p["entry"] - p["risk"]) * s, 3),
               "trend": (0 if len(cx.closes) < 20 else (1 if cx.closes[-1] > sum(cx.closes[-20:]) / 20 else -1)),
+              "target0": round(p["target"] * s, 3) if p.get("target") is not None else None,
               "exit": round(px_m * s, 3), "why": why, "R": round(r, 3), "micros": p["micros"], "pnl": round(pnl, 2), "f": p.get("f", {})}
         self.trades.append(tr)
         if cx.record:
@@ -1258,6 +1259,44 @@ def trade_detail(i):
             "bars": [[b[0], b[1], b[2], b[3], b[4], b[5]] for b in rth if et_date(b[0]) in (prev[-1:] + [t["date"]])],
             "pdh": max(b[2] for b in pd_) if pd_ else None, "pdl": min(b[3] for b in pd_) if pd_ else None}
 
+# ---------------- replay: run the bot on a past day, bar by bar, exactly as it trades live ----------------
+_RP = {"sym": None, "bars": None}
+def _replay_bars(sym):
+    if _RP["sym"] != sym:
+        _RP["bars"] = None
+        with open(os.path.join(DATA, f"bars2_{sym}.json")) as f:
+            _RP["bars"] = json.load(f)
+        _RP["sym"] = sym
+    return _RP["bars"]
+
+def replay_days(sym):
+    B = _replay_bars(sym)
+    days = sorted({et_date(b[0]) for b in B if RTH_A <= et_min(b[0]) < RTH_B})
+    return {"sym": sym, "days": days[-260:], "symbols": SYMBOLS}
+
+def replay_day(sym, day):
+    B = _replay_bars(sym)
+    days = sorted({et_date(b[0]) for b in B if RTH_A <= et_min(b[0]) < RTH_B})
+    if day not in days:
+        return {"error": "No data for that day."}
+    i = days.index(day)
+    start = days[max(0, i - 45)]                      # 45 trading days of warm-up, like the live bot
+    use = [b for b in B if start <= et_date(b[0]) <= day]
+    cx = Ctx(sym, record=False)
+    for b in use:
+        cx.process(b)
+    T = [t for tr in cx.traders for t in tr.trades if t["date"] == day]
+    for t in T:
+        t.pop("f", None)
+    rth = [b for b in use if et_date(b[0]) == day and RTH_A <= et_min(b[0]) < RTH_B]
+    pm = [b for b in use if et_date(b[0]) == day and et_min(b[0]) < RTH_A]
+    prev = [b for b in use if i > 0 and et_date(b[0]) == days[i - 1] and RTH_A <= et_min(b[0]) < RTH_B]
+    return {"sym": sym, "fut": FUT.get(sym, ("", 1))[0], "day": day, "bb_k": BB_K, "risk": RISK_DOLLARS,
+            "bars": [[b[0], b[1], b[2], b[3], b[4], b[5]] for b in rth],
+            "pdh": max(b[2] for b in prev) if prev else None, "pdl": min(b[3] for b in prev) if prev else None,
+            "pmh": max(b[2] for b in pm) if pm else None, "pml": min(b[3] for b in pm) if pm else None,
+            "trades": sorted(T, key=lambda t: t["t_fill"])}
+
 def clean_json(x):
     """Browsers can't read NaN/Infinity in JSON, so turn them into null."""
     if isinstance(x, float):
@@ -1325,6 +1364,18 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 cd = {"error": f"Chart error: {type(e).__name__}: {e}", "symbols": SYMBOLS}
             body, ctype = json.dumps(cd).encode(), "application/json"
+        elif self.path.startswith("/api/replay"):
+            q = dict(kv.split("=", 1) for kv in self.path.split("?", 1)[-1].split("&") if "=" in kv) if "?" in self.path else {}
+            sym = (q.get("sym") or (SYMBOLS[0] if SYMBOLS else "QQQ")).upper()
+            try:
+                d = replay_day(sym, q["day"]) if q.get("day") else replay_days(sym)
+            except FileNotFoundError:
+                d = {"error": f"No saved history for {sym} yet."}
+            except Exception as e:
+                d = {"error": f"{type(e).__name__}: {e}"}
+            body, ctype = json.dumps(clean_json(d)).encode(), "application/json"
+        elif self.path.startswith("/replay"):
+            body, ctype = REPLAY_PAGE.encode(), "text/html; charset=utf-8"
         elif self.path.startswith("/api/trades"):
             body, ctype = json.dumps(clean_json(trade_list())).encode(), "application/json"
         elif self.path.startswith("/api/trade"):
@@ -1365,6 +1416,7 @@ h3{margin:0 0 8px;font-size:12px;color:var(--acc);font-weight:600;letter-spacing
 canvas{width:100%;display:block;height:46px;margin-top:6px}
 </style></head><body><div class="wrap">
 <div class="p"><h3>STRATEGY LAB · <span id="pl"></span> · PAPER</h3><a href="/chart" style="display:inline-block;margin:4px 0 8px;padding:10px 14px;border-radius:8px;background:#5eead4;color:#07090d;font-weight:700;text-decoration:none">Open live chart</a><div id="st" class="mute"></div><div id="er" class="warn"></div></div>
+<div class="p" id="orbp"><h3>BOT CORE</h3><canvas id="orb" style="width:100%;height:320px;display:block"></canvas><div id="orbcap" class="mute" style="text-align:center;min-height:1.4em;font-size:13px"></div></div>
 <div class="p"><h3>RIGHT NOW</h3><div id="nw"></div></div>
 <div class="p"><h3>BACKTEST LEADERBOARD · <span id="bp"></span></h3>
 <div class="mute" style="font-size:11px">"Learned filter" re-scores each strategy as if it had only traded where its own <i>earlier</i> results were positive (market, hour, gap, volatility, weekday). It never peeks ahead. "Works best/worst" are hints from the full history and need live confirmation. Sorted by average R per trade. <span class="tag g">BOTH HALVES +</span> means profitable in both the first and second half of history. That's the bar for a strategy to be worth paper trading.</div>
@@ -1422,8 +1474,136 @@ function accounts(A){if(!A)return;
 function research(r){if(!r)return;const c=r.chosen;
  $('rs').innerHTML=`Last run ${esc(r.ran)} · chosen on ${esc(r.dev)}, checked on the locked exam ${esc(r.lock)}.<br><b class="up">Recommended: ${esc(c.name)} · ${esc(c.sizing)}</b> → full-history pass ${pct(c.full_pass)} / blow ${pct(c.full_blow)}, win rate ${pct(c.win)}, exam ${rr(c.lock_net)} per trade`;
  $('rt').innerHTML=r.rows.slice(0,8).map((x,k)=>`<tr${k===0?' style="background:#0f2a1a"':''}><td style="white-space:normal">${k+1}. ${esc(x.name)} · <span class="mute">${esc(x.sizing)}</span><br><span class="mute">win</span> ${pct(x.win)} · <span class="mute">exam</span> <span class="${cls(x.lock_net)}">${rr(x.lock_net)}</span> · <span class="mute">pass</span> ${pct(x.full_pass)} · <span class="mute">blow</span> ${pct(x.full_blow)}</td></tr>`).join('')}
-async function poll(){try{S=await (await fetch('/api/state',{cache:'no-store'})).json();render();research(S.research);accounts(S.accounts)}catch(e){$('er').textContent='Bot not reachable. Is the service running?'}}
+const ORB={c:null,x:null,W:0,H:0,a:0,comets:{},pts:[],ring:[],sound:false,calm:matchMedia('(prefers-reduced-motion: reduce)').matches,seen:null,res:{}};
+(()=>{const b=document.createElement('button');b.id='fxs';b.type='button';b.textContent='sound: off';
+ b.style.cssText='position:fixed;right:10px;bottom:10px;z-index:51;background:#0b1118;color:#8aa0b4;border:1px solid #1c2430;border-radius:10px;padding:8px 12px;font:12px ui-monospace,monospace';
+ b.onclick=()=>{ORB.sound=!ORB.sound;b.textContent='sound: '+(ORB.sound?'on':'off');if(ORB.sound)tone(660,.08)};document.body.appendChild(b);
+ const N=520,g=Math.PI*(3-Math.sqrt(5));for(let i=0;i<N;i++){const y=1-2*(i+.5)/N,r=Math.sqrt(1-y*y),t=g*i;ORB.pts.push([Math.cos(t)*r,y,Math.sin(t)*r])}
+ for(let i=0;i<90;i++){const t=i/90*Math.PI*2;ORB.ring.push([Math.cos(t)*1.55,0,Math.sin(t)*1.55])}})();
+let AC=null;function tone(f,d,type){if(!ORB.sound)return;try{AC=AC||new (window.AudioContext||window.webkitAudioContext)();const o=AC.createOscillator(),g=AC.createGain();o.type=type||'sine';o.frequency.value=f;
+ g.gain.setValueAtTime(.1,AC.currentTime);g.gain.exponentialRampToValueAtTime(.001,AC.currentTime+d);o.connect(g).connect(AC.destination);o.start();o.stop(AC.currentTime+d)}catch(e){}}
+function orbSize(){const c=$('orb');if(!c)return false;const r=devicePixelRatio||1;ORB.W=c.clientWidth;ORB.H=c.clientHeight;c.width=ORB.W*r;c.height=ORB.H*r;ORB.c=c;ORB.x=c.getContext('2d');ORB.x.setTransform(r,0,0,r,0,0);return true}
+function rot(p,a,tilt){const ca=Math.cos(a),sa=Math.sin(a);let x=p[0]*ca-p[2]*sa,z=p[0]*sa+p[2]*ca,y=p[1];const ct=Math.cos(tilt),st=Math.sin(tilt);return [x,y*ct-z*st,y*st+z*ct]}
+function proj(p,R){const F=4.2,k=F/(F+p[2]);return [ORB.W/2+p[0]*R*k,ORB.H/2+p[1]*R*k,k]}
+function addComet(id,col,label,open){const a=Math.random()*Math.PI*2,e=(Math.random()-.5)*1.2;
+ ORB.comets[id]={id,col,label,ph:open?'orbit':'in',t:0,ang:a,inc:(Math.random()-.5)*1.1,spd:.018+Math.random()*.012,rad:open?1.75:3.4,trail:[],pos:[Math.cos(a)*3.4,e,Math.sin(a)*3.4]}}
+function outComet(id,col){const k=ORB.comets[id];if(k){k.ph='out';k.col=col;k.t=0}else{addComet(id,col,'',true);ORB.comets[id].ph='out'}}
+function orbFrame(){if(!ORB.x&&!orbSize()){requestAnimationFrame(orbFrame);return}const x=ORB.x,W=ORB.W,H=ORB.H,R=Math.min(W,H)*.26;
+ x.clearRect(0,0,W,H);ORB.a+=ORB.calm?.002:.006;const tilt=.35;
+ const pulse=1+.04*Math.sin(Date.now()/600),cg=x.createRadialGradient(W/2,H/2,0,W/2,H/2,R*1.5*pulse);
+ cg.addColorStop(0,'rgba(94,234,212,.55)');cg.addColorStop(.35,'rgba(94,234,212,.16)');cg.addColorStop(1,'rgba(94,234,212,0)');x.fillStyle=cg;x.fillRect(0,0,W,H);
+ const P=ORB.pts.map(p=>rot(p,ORB.a,tilt)).sort((a,b)=>b[2]-a[2]);
+ P.forEach(p=>{const q=proj(p,R),f=(1-p[2])/2;x.fillStyle=`rgba(${Math.round(120+100*f)},${Math.round(200+40*f)},${Math.round(220+20*f)},${.15+.75*f})`;x.beginPath();x.arc(q[0],q[1],(.6+1.4*f)*q[2],0,7);x.fill()});
+ x.strokeStyle='rgba(94,234,212,.35)';x.lineWidth=1;x.beginPath();ORB.ring.forEach((p,i)=>{const q=proj(rot(p,-ORB.a*1.6,tilt+.25),R);i?x.lineTo(q[0],q[1]):x.moveTo(q[0],q[1])});x.closePath();x.stroke();
+ const core=x.createRadialGradient(W/2,H/2,0,W/2,H/2,R*.45);core.addColorStop(0,'rgba(230,255,250,.9)');core.addColorStop(1,'rgba(94,234,212,0)');x.fillStyle=core;x.beginPath();x.arc(W/2,H/2,R*.45,0,7);x.fill();
+ Object.values(ORB.comets).forEach(k=>{k.t++;
+  if(k.ph==='in'){k.rad+=(1.75-k.rad)*.06;k.ang+=.05;if(Math.abs(k.rad-1.75)<.03)k.ph='orbit'}
+  else if(k.ph==='orbit'){k.ang+=k.spd}
+  else{k.rad+=.09+k.t*.004;k.ang+=.01}
+  const p=[Math.cos(k.ang)*k.rad,Math.sin(k.ang)*k.rad*Math.sin(k.inc),Math.sin(k.ang)*k.rad*Math.cos(k.inc)];k.pos=rot(p,ORB.a*.3,tilt);
+  const q=proj(k.pos,R);k.trail.push(q);if(k.trail.length>22)k.trail.shift();
+  for(let i=1;i<k.trail.length;i++){const a=k.trail[i-1],b=k.trail[i];x.strokeStyle=k.col;x.globalAlpha=i/k.trail.length*.8;x.lineWidth=(1+i/k.trail.length*5)*q[2];x.beginPath();x.moveTo(a[0],a[1]);x.lineTo(b[0],b[1]);x.stroke()}
+  x.globalAlpha=1;const hg=x.createRadialGradient(q[0],q[1],0,q[0],q[1],12*q[2]);hg.addColorStop(0,'#fff');hg.addColorStop(.3,k.col);hg.addColorStop(1,'rgba(0,0,0,0)');x.fillStyle=hg;x.beginPath();x.arc(q[0],q[1],12*q[2],0,7);x.fill();
+  if(k.ph==='out'&&k.rad>5)delete ORB.comets[k.id]});
+ x.globalAlpha=1;requestAnimationFrame(orbFrame)}
+addEventListener('resize',orbSize);requestAnimationFrame(orbFrame);
+function fx(S){const now=(S.now||[]).filter(r=>String(r.state).startsWith('IN TRADE')),rec=S.recent||[];
+ const oid=r=>r.sym+'|'+r.strat,cid=t=>t.sym+'|'+t.strat+'|'+t.t_exit,cap=s=>{const c=$('orbcap');if(c)c.textContent=s};
+ const col=r=>/SHORT/.test(r.state)?'#ef4444':'#22c55e';
+ if(ORB.seen===null){ORB.seen=new Set(rec.map(cid));ORB.open=new Set();
+  now.forEach(r=>{addComet(oid(r),col(r),r.strat,true);ORB.open.add(oid(r))});
+  cap(now.length?'Comets orbiting = trades open right now.':'Waiting for the next trade. A comet flies in when the bot enters.');return}
+ now.forEach(r=>{const id=oid(r);if(!ORB.open.has(id)){addComet(id,col(r),r.strat,false);ORB.open.add(id);
+  cap(`IN · ${r.strat} · ${r.sym} · ${/SHORT/.test(r.state)?'▼ SHORT':'▲ LONG'}`);tone(520,.12,'triangle');setTimeout(()=>tone(780,.16,'triangle'),120)}});
+ rec.filter(t=>!ORB.seen.has(cid(t))).forEach(t=>{ORB.seen.add(cid(t));const id=t.sym+'|'+t.strat,w=(t.pnl||0)>0;
+  outComet(id,w?'#22c55e':'#ef4444');ORB.open.delete(id);
+  cap(`OUT · ${w?'WIN':'LOSS'} ${(t.pnl||0)>=0?'+':'−'}$${Math.abs(t.pnl||0).toFixed(0)} · ${t.strat} · ${t.sym}`);
+  if(w)[660,880,1100].forEach((f,i)=>setTimeout(()=>tone(f,.18),i*110));else tone(220,.35,'sawtooth')});
+ const live=new Set(now.map(oid));[...ORB.open].forEach(id=>{if(!live.has(id)&&ORB.comets[id]&&ORB.comets[id].ph!=='out'){outComet(id,'#94a3b8');ORB.open.delete(id)}})}
+async function poll(){try{S=await (await fetch('/api/state',{cache:'no-store'})).json();render();research(S.research);accounts(S.accounts);try{fx(S)}catch(e){}}catch(e){$('er').textContent='Bot not reachable. Is the service running?'}}
 poll();setInterval(poll,15000);
+}
+</script></body></html>"""
+
+
+REPLAY_PAGE = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Market Replay</title>
+<style>
+:root{--bg:#07090d;--panel:#0d1117;--line:#1c2430;--ink:#d7e2ee;--mute:#6f7f93;--up:#22c55e;--dn:#ef4444;--acc:#5eead4}
+*{box-sizing:border-box;min-width:0}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 ui-monospace,Consolas,monospace}
+.wrap{max-width:1100px;margin:auto;padding:10px 12px}a{color:var(--acc)}
+.p{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px;margin:10px 0}
+h3{margin:0 0 6px;font-size:12px;color:var(--acc);letter-spacing:.04em}
+.ctl{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+select,button{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:inherit;min-height:42px}
+button.on{background:var(--acc);color:#07090d;font-weight:700}
+#cv{width:100%;height:56vh;display:block}
+.up{color:var(--up)}.dn{color:var(--dn)}.mute{color:var(--mute)}
+.card{background:#0a0e14;border-radius:8px;padding:8px;margin:5px 0;border-left:3px solid var(--acc)}
+.chips label{display:inline-flex;gap:4px;align-items:center;margin:3px 8px 3px 0;white-space:nowrap}
+.key span{margin-right:10px;white-space:nowrap;font-size:12px}
+</style></head><body><div class="wrap">
+<div style="display:flex;justify-content:space-between"><a href="/chart">← Live chart</a><a href="/">Strategy lab</a></div>
+<div class="p"><h3>MARKET REPLAY · THE BOT TRADES A PAST DAY, MINUTE BY MINUTE</h3>
+<div class="ctl"><select id="sym"></select><select id="day"></select><button id="rnd" type="button">Random 2026 day</button></div>
+<div class="ctl" style="margin-top:6px"><button id="play" type="button">▶ Play</button><button data-sp="1" type="button">1x</button><button data-sp="5" type="button" class="on">5x</button><button data-sp="20" type="button">20x</button><button id="end" type="button">Skip to close</button><span class="mute" id="clock"></span></div>
+<div class="chips mute" id="chips" style="margin-top:6px"></div></div>
+<div class="p"><canvas id="cv"></canvas>
+<div class="key mute"><span style="color:#ef4444">— prev-day high</span><span style="color:#22c55e">— prev-day low</span><span style="color:#f59e0b">- - premarket</span><span style="color:#facc15">— VWAP</span><span style="color:#93c5fd">— Bollinger</span><span>dashed red = stop · dashed teal = target</span></div></div>
+<div class="p"><h3>TRADES SO FAR</h3><div id="tl" class="mute">Press play.</div><div id="tot" style="margin-top:6px"></div></div>
+<p class="mute" style="font-size:12px">Real 1-minute prices from that day (ETF stand-ins: QQQ = MNQ, GLD = MGC, USO = MCL…). The bot's real code runs on them with 45 days of warm-up, so it only knows what it would have known at each minute. Trade results appear when each trade closes. Dollar amounts at the lab's $<span id="rk"></span> risk per trade.</p>
+</div>
+<script>
+{
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const tm=t=>new Date(t*1000).toLocaleTimeString('en-US',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit',hour12:false});
+const TOP=['sweep_pd','orb5','tjr_rules','bb_mr'];let D=null,k=0,sp=5,timer=null,show=new Set(TOP),days=[];
+function chips(){const ss=[...new Set((D?D.trades:[]).map(t=>t.strat).concat(TOP))].sort();
+ $('chips').innerHTML='Show: '+ss.map(s=>`<label><input type="checkbox" value="${esc(s)}" ${show.has(s)?'checked':''}>${esc(s)}</label>`).join('');
+ document.querySelectorAll('#chips input').forEach(c=>c.onchange=()=>{c.checked?show.add(c.value):show.delete(c.value);draw()})}
+async function loadDays(){const s=$('sym').value;$('day').innerHTML='<option>loading…</option>';
+ const r=await (await fetch('/api/replay?sym='+encodeURIComponent(s))).json();if(r.error){$('tl').textContent=r.error;return}
+ if(!$('sym').options.length||$('sym').dataset.init!=='1'){$('sym').innerHTML=r.symbols.map(x=>`<option${x===s?' selected':''}>${esc(x)}</option>`).join('');$('sym').dataset.init='1'}
+ days=r.days;$('day').innerHTML=days.slice().reverse().map(d=>`<option>${d}</option>`).join('');loadDay()}
+async function loadDay(){stop();k=0;D=null;$('tl').textContent='Running the bot on that day…';draw();
+ const r=await (await fetch('/api/replay?sym='+encodeURIComponent($('sym').value)+'&day='+$('day').value)).json();
+ if(r.error){$('tl').textContent=r.error;return}D=r;$('rk').textContent=Math.round(r.risk);chips();k=Math.min(10,D.bars.length);draw();$('tl').textContent='Press play.'}
+function stop(){if(timer){clearInterval(timer);timer=null}$('play').textContent='▶ Play'}
+$('play').onclick=()=>{if(!D)return;if(timer){stop();return}if(k>=D.bars.length)k=10;$('play').textContent='❚❚ Pause';timer=setInterval(()=>{k=Math.min(D.bars.length,k+1);draw();if(k>=D.bars.length)stop()},Math.round(600/sp))};
+document.querySelectorAll('[data-sp]').forEach(b=>b.onclick=()=>{sp=+b.dataset.sp;document.querySelectorAll('[data-sp]').forEach(x=>x.classList.toggle('on',x===b));if(timer){stop();$('play').click()}});
+$('end').onclick=()=>{if(!D)return;stop();k=D.bars.length;draw()};
+$('rnd').onclick=()=>{const y=days.filter(d=>d>='2026-01-01');if(!y.length)return;$('day').value=y[Math.floor(Math.random()*y.length)];loadDay()};
+$('sym').onchange=loadDays;$('day').onchange=loadDay;
+function draw(){const c=$('cv'),r=devicePixelRatio||1,W=c.clientWidth,H=c.clientHeight;c.width=W*r;c.height=H*r;const x=c.getContext('2d');x.setTransform(r,0,0,r,0,0);x.clearRect(0,0,W,H);
+ if(!D){x.fillStyle='#6f7f93';x.font='13px ui-monospace';x.fillText('Pick a market and a day.',10,22);return}
+ const B=D.bars.slice(0,k),now=B.length?B[B.length-1][0]:0;$('clock').textContent=B.length?D.day+' '+tm(now)+' ET':'';
+ const T=D.trades.filter(t=>show.has(t.strat)&&t.t_fill<=now);
+ let lo=Math.min(...B.map(b=>b[3])),hi=Math.max(...B.map(b=>b[2]));T.forEach(t=>{[t.entry,t.stop0].forEach(v=>{if(v!=null){lo=Math.min(lo,v);hi=Math.max(hi,v)}})});
+ [D.pdh,D.pdl,D.pmh,D.pml].forEach(v=>{if(v!=null&&v>lo-(hi-lo)*.5&&v<hi+(hi-lo)*.5){lo=Math.min(lo,v);hi=Math.max(hi,v)}});const pad=(hi-lo)*.06||.5;lo-=pad;hi+=pad;
+ const N=D.bars.length,Rr=62,X=i=>6+(W-Rr-12)*(i+.5)/N,Y=v=>8+(H-30)*(1-(v-lo)/(hi-lo)),cw=Math.max(1,(W-Rr-12)/N*.7);
+ x.font='11px ui-monospace';x.strokeStyle='#1c2430';x.fillStyle='#6f7f93';
+ for(let q=0;q<=5;q++){const v=lo+(hi-lo)*q/5;x.beginPath();x.moveTo(0,Y(v));x.lineTo(W-Rr,Y(v));x.stroke();x.fillText(v.toFixed(2),W-Rr+4,Y(v)+4)}
+ for(let i=0;i<N;i+=60)x.fillText(tm(D.bars[i][0]),Math.max(2,X(i)-16),H-6);
+ const hl=(v,col,dash,txt)=>{if(v==null||v<lo||v>hi)return;x.setLineDash(dash?[5,4]:[]);x.strokeStyle=col;x.lineWidth=1.1;x.beginPath();x.moveTo(0,Y(v));x.lineTo(W-Rr,Y(v));x.stroke();x.setLineDash([]);x.fillStyle=col;x.fillText(txt,4,Y(v)-3)};
+ hl(D.pdh,'#ef4444',0,'PDH');hl(D.pdl,'#22c55e',0,'PDL');hl(D.pmh,'#f59e0b',1,'PM high');hl(D.pml,'#f59e0b',1,'PM low');
+ let pv=0,vv=0;x.strokeStyle='#facc15';x.lineWidth=1.2;x.beginPath();B.forEach((b,i)=>{const tp=(b[2]+b[3]+b[4])/3;pv+=tp*(b[5]||1);vv+=(b[5]||1);const y=Y(pv/vv);i?x.lineTo(X(i),y):x.moveTo(X(i),y)});x.stroke();
+ const c5=[];B.forEach((b,i)=>{if(i%5===4)c5.push([i,b[4]])});x.strokeStyle='#93c5fd';x.lineWidth=1;
+ [1,-1].forEach(sg=>{x.beginPath();let st=0;c5.forEach((p,j)=>{if(j<19)return;const w=c5.slice(j-19,j+1).map(z=>z[1]),mu=w.reduce((a,z)=>a+z,0)/20,sd=Math.sqrt(w.reduce((a,z)=>a+(z-mu)**2,0)/20),y=Y(mu+sg*(D.bb_k||2)*sd);st?x.lineTo(X(p[0]),y):x.moveTo(X(p[0]),y);st=1});x.stroke()});
+ B.forEach((b,i)=>{const up=b[4]>=b[1];x.strokeStyle=x.fillStyle=up?'#22c55e':'#ef4444';x.beginPath();x.moveTo(X(i),Y(b[2]));x.lineTo(X(i),Y(b[3]));x.stroke();const y1=Y(Math.max(b[1],b[4])),y2=Y(Math.min(b[1],b[4]));x.fillRect(X(i)-cw/2,y1,cw,Math.max(1,y2-y1))});
+ const bi=t=>{let j=0;D.bars.forEach((b,i)=>{if(b[0]<=t)j=i});return j};
+ T.forEach(t=>{const i1=bi(t.t_fill),done=t.t_exit<=now,i2=done?bi(t.t_exit):k-1,L=t.side==='LONG';
+  x.setLineDash([5,4]);x.lineWidth=1.2;x.strokeStyle='#ef4444';x.beginPath();x.moveTo(X(i1),Y(t.stop0));x.lineTo(X(i2),Y(t.stop0));x.stroke();
+  if(t.target0!=null){x.strokeStyle='#5eead4';x.beginPath();x.moveTo(X(i1),Y(t.target0));x.lineTo(X(i2),Y(t.target0));x.stroke()}x.setLineDash([]);
+  x.fillStyle=L?'#22c55e':'#ef4444';x.beginPath();const y=Y(t.entry);x.moveTo(X(i1),y);x.lineTo(X(i1)-6,y+(L?11:-11));x.lineTo(X(i1)+6,y+(L?11:-11));x.fill();
+  x.fillStyle='#d7e2ee';x.fillText(t.strat,Math.min(X(i1)+8,W-Rr-70),y+(L?22:-14));
+  if(done){x.fillStyle=t.R>=0?'#22c55e':'#ef4444';x.font='bold 13px ui-monospace';x.fillText('✕',X(i2)-5,Y(t.exit)+5);x.font='11px ui-monospace'}});
+ const usd=v=>(v>=0?'+':'−')+'$'+Math.abs(Math.round(v)).toLocaleString();
+ $('tl').innerHTML=T.length?T.map(t=>{const done=t.t_exit<=now;return `<div class="card" style="border-left-color:${t.side==='LONG'?'#22c55e':'#ef4444'}">${tm(t.t_fill)} · <b>${esc(t.strat)}</b> ${t.side} at ${t.entry} · stop ${t.stop0}${t.target0!=null?' · target '+t.target0:''} · ${t.micros} micros<br>${done?`<b class="${t.R>=0?'up':'dn'}">${tm(t.t_exit)} ${esc(t.why)}: ${t.R>=0?'+':''}${t.R.toFixed(2)}R · ${usd(t.pnl)}</b>`:'<span class="mute">open…</span>'}${t.src?'<br><span class="mute">'+esc(t.src)+'</span>':''}</div>`}).join(''):'No trades yet for the strategies shown.';
+ const by={};T.filter(t=>t.t_exit<=now).forEach(t=>{by[t.strat]=(by[t.strat]||0)+t.pnl});
+ $('tot').innerHTML=Object.keys(by).length?'Closed so far: '+Object.entries(by).map(([s,v])=>`${esc(s)} <b class="${v>=0?'up':'dn'}">${usd(v)}</b>`).join(' · '):''}
+addEventListener('resize',draw);
+fetch('/api/replay').then(r=>r.json()).then(r=>{if(r.error){$('tl').textContent=r.error;return}$('sym').innerHTML=r.symbols.map(x=>`<option>${esc(x)}</option>`).join('');$('sym').dataset.init='1';days=r.days;$('day').innerHTML=days.slice().reverse().map(d=>`<option>${d}</option>`).join('');loadDay()}).catch(()=>{$('tl').textContent='Bot not reachable'});
 }
 </script></body></html>"""
 
@@ -1512,7 +1692,7 @@ h3{margin:0 0 6px;font-size:12px;color:var(--acc);letter-spacing:.04em}
 .up{color:var(--up)}.dn{color:var(--dn)}.mute{color:var(--mute)}a{color:var(--acc)}
 .key span{margin-right:10px;white-space:nowrap;font-size:12px}
 </style></head><body><div class="wrap">
-<div style="display:flex;justify-content:space-between;align-items:center"><a href="/">← Strategy lab</a> · <a href="/trades">Trade replays</a><span class="mute" id="st"></span></div>
+<div style="display:flex;justify-content:space-between;align-items:center"><a href="/">← Strategy lab</a> · <a href="/trades">Trade replays</a> · <a href="/replay">Market replay</a><span class="mute" id="st"></span></div>
 <div class="tabs" id="tabs"></div>
 <div class="p"><canvas id="cv"></canvas>
 <div class="key mute"><span style="color:#ef4444">— prev-day high</span><span style="color:#22c55e">— prev-day low</span><span style="color:#f59e0b">- - premarket</span><span style="color:#a78bfa">- - 5-min range</span><span style="color:#facc15">— VWAP</span><span style="color:#22c55e">▮ bullish FVG</span><span style="color:#ef4444">▮ bearish FVG</span><span>(faded = filled)</span></div></div>
