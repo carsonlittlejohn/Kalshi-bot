@@ -70,11 +70,12 @@ from datetime import timedelta, timezone
 m.RISK_DOLLARS = m.RISK_DOLLARS
 S = []
 print(f"\nReplaying {DAY} on full market data (SIP), every strategy, 45-day warm-up...", flush=True)
-for s in m.SYMBOLS:
+MK = [x for x in ["QQQ", "GLD", "USO", "SPY", "IWM", "DIA", "SLV"] if os.path.exists(f"data/bars2_{x}.json")]
+for s in MK:
     try:
         B = json.load(open(f"data/bars2_{s}.json"))
-    except Exception:
-        continue
+    except Exception as e:
+        print(f"  {s}: can't read saved bars ({e})"); continue
     if not any(m.et_date(b[0]) == DAY for b in B):
         d0 = datetime.strptime(DAY, "%Y-%m-%d").replace(tzinfo=ET)
         try:
@@ -83,13 +84,14 @@ for s in m.SYMBOLS:
             print(f"  {s}: couldn't get today's bars ({e})"); continue
     days = sorted({m.et_date(b[0]) for b in B if m.RTH_A <= m.et_min(b[0]) < m.RTH_B})
     if DAY not in days:
-        continue
+        print(f"  {s}: no bars for {DAY}"); continue
     i = days.index(DAY); start = days[max(0, i - 45)]
     cx = m.Ctx(s, record=False)
     for b in B:
         if start <= m.et_date(b[0]) <= DAY:
             cx.process(b)
-    S += [t for tr in cx.traders for t in tr.trades if t["date"] == DAY]
+    got = [t for tr in cx.traders for t in tr.trades if t["date"] == DAY]
+    S += got; print(f"  {s}: {len(got)} trades", flush=True)
     del B
 print(f"TODAY on full data (${m.RISK_DOLLARS:.0f} risk)\n" + lh)
 for s in sorted({t["strat"] for t in S}):
