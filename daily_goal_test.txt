@@ -1,0 +1,71 @@
+# Daily-goal test on 2026: does "stop for the day at +$1,200" help pass LucidPro 50K and make payout days?
+# The bot's own code trades sweep_pd, orb15 and bb_mr on all 7 markets (2025 = warm-up only, 2026 scored).
+# Each setup is played day by day through 2026 at several risk sizes, with LucidPro 50K rules:
+#   $3,000 target · $2,000 max loss trailing on end-of-day balance (locks at +$100) · $1,200 daily loss limit
+#   (soft: no new trades that day, the day's loss is capped there) · trades in the order they really filled.
+# "Daily goal" = once the day's closed P&L reaches +$1,200, take no new trades that day.
+import json, os, sys, random
+sys.path.insert(0, "/opt/kalshi"); sys.path.insert(0, ".")
+import smc_bot as m
+BASE, YEAR, CACHE = 250.0, "2026-01-01", "data/trades_dailygoal.json"
+MK = [s for s in ["QQQ", "GLD", "USO", "SPY", "IWM", "DIA", "SLV"] if os.path.exists(f"data/bars2_{s}.json")]
+STR = ["sweep_pd", "orb15", "bb_mr"]
+if os.path.exists(CACHE):
+    T = json.load(open(CACHE))
+else:
+    print("Running the bot on 2 years of prices (10-20 minutes, only the first time)...", flush=True)
+    m.RISK_DOLLARS = BASE; m.STRATS = STR; T = []
+    for s in MK:
+        B = json.load(open(f"data/bars2_{s}.json")); cx = m.Ctx(s, record=False)
+        for b in B:
+            cx.process(b)
+        T += [{k: t[k] for k in ("strat", "sym", "date", "t_fill", "t_exit", "pnl", "R")} for tr in cx.traders for t in tr.trades]
+        del B; print(f"  {s} done", flush=True)
+    json.dump(T, open(CACHE, "w"))
+T = [t for t in T if t["date"] >= YEAR]
+DAYS = sorted({t["date"] for t in T})
+
+def day_pnl(trades, scale, goal):
+    """One day's result: trades in fill order, daily loss limit, optional daily profit goal."""
+    closed, out = [], 0.0
+    for t in sorted(trades, key=lambda t: t["t_fill"]):
+        done = sum(c["pnl"] * scale for c in closed if c["t_exit"] <= t["t_fill"])
+        if done <= -1200 or (goal and done >= goal):
+            continue
+        closed.append(t)
+    out = sum(c["pnl"] * scale for c in closed)
+    return max(out, -1200.0)
+
+def evaluate(daily):
+    """Play LucidPro 50K from the first day: 'pass', 'blow' or 'open', and days used."""
+    eq = peak = 0.0
+    for i, d in enumerate(daily, 1):
+        eq += d
+        if eq >= 3000: return "pass", i
+        peak = max(peak, eq)
+        if eq <= min(peak - 2000, 100): return "blow", i
+    return "open", len(daily)
+
+SETUPS = {"sweep_pd": ["sweep_pd"], "orb15": ["orb15"], "bb_mr": ["bb_mr"], "orb15 + bb_mr": ["orb15", "bb_mr"],
+          "all three": ["sweep_pd", "orb15", "bb_mr"]}
+random.seed(12)
+print(f"\n2026: {DAYS[0]} to {DAYS[-1]} ({len(DAYS)} trading days with trades) · LucidPro 50K rules\n")
+print(f"{'setup':15} {'risk':>5} {'goal':>6} {'avg day':>8} {'$1,200+ days':>12} {'3 in a row':>10}  {'pass':>5} {'blow':>5}  real-order start-anyday pass/blow")
+for name, ss in SETUPS.items():
+    by = {d: [t for t in T if t["date"] == d and t["strat"] in ss] for d in DAYS}
+    for risk in (250, 350, 500):
+        sc = risk / BASE
+        for goal in (None, 1200):
+            daily = [day_pnl(by[d], sc, goal) for d in DAYS]
+            big = [x >= 1200 for x in daily]
+            runs3 = sum(all(big[i:i + 3]) for i in range(len(big) - 2))
+            R = [evaluate(random.sample(daily, len(daily))) for _ in range(5000)]
+            ps = sum(r[0] == "pass" for r in R) / len(R); bl = sum(r[0] == "blow" for r in R) / len(R)
+            S = [evaluate(daily[i:]) for i in range(len(daily))]
+            sp = sum(r[0] == "pass" for r in S) / len(S); sb = sum(r[0] == "blow" for r in S) / len(S)
+            print(f"{name:15} ${risk:4} {('$1.2k' if goal else 'none'):>6} {sum(daily)/len(daily):+8.0f} {sum(big)/len(big)*100:10.0f}%  {runs3:9}   {ps*100:4.0f}% {bl*100:4.0f}%   {sp*100:3.0f}% / {sb*100:3.0f}%", flush=True)
+    print()
+print("avg day = average daily P&L. $1,200+ days = share of trading days that made at least $1,200.")
+print("3 in a row = how many times 2026 had three $1,200+ days back to back (a payout cycle).")
+print("pass/blow = 5,000 reshuffled day orders. real-order = starting an eval on each 2026 day, days in real order.")
+print("Rule of thumb: worth paying for only if pass clearly beats blow in BOTH columns.")

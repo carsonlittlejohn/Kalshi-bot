@@ -1,0 +1,56 @@
+# 2026-only test: every strategy, run by the bot's own code minute by minute over all 7 markets
+# (with 2025 used only as warm-up), then scored on 2026 trades alone. $250 risk, fees + slippage included.
+# Shows each strategy's 2026 result next to its full 2-year result, 1st vs 2nd half of 2026,
+# profitable months, and 10,000 reshuffled LucidPro 50K evaluations.
+import json, os, sys, random
+sys.path.insert(0, "/opt/kalshi"); sys.path.insert(0, ".")
+import smc_bot as m
+RISK, YEAR = 250.0, "2026-01-01"
+MK = [s for s in ["QQQ", "GLD", "USO", "SPY", "IWM", "DIA", "SLV"] if os.path.exists(f"data/bars2_{s}.json")]
+m.RISK_DOLLARS = RISK
+STR = list(m.STRATS)
+print(f"Running {len(STR)} strategies on {', '.join(MK)} (takes 15-25 minutes)...", flush=True)
+T = []
+for s in MK:
+    B = json.load(open(f"data/bars2_{s}.json")); cx = m.Ctx(s, record=False)
+    for b in B:
+        cx.process(b)
+    T += [t for tr in cx.traders for t in tr.trades]; del B
+    print(f"  {s} done", flush=True)
+Y = [t for t in T if t["date"] >= YEAR]
+days = sorted({t["date"] for t in Y}); mid = days[len(days) // 2] if days else YEAR
+weeks = max(1, len(days) / 5)
+random.seed(8)
+def lucid(P, runs=10000):
+    ps = bl = 0
+    for _ in range(runs):
+        eq = peak = 0.0
+        for _ in range(3000):
+            eq += random.choice(P); peak = max(peak, eq)
+            if eq >= 3000: ps += 1; break
+            if eq <= min(peak - 2000, 100): bl += 1; break
+    return ps / runs, bl / runs
+avg = lambda L: sum(t["pnl"] for t in L) / RISK / len(L) if L else float("nan")
+trend_ok = lambda t: t.get("trend", 0) == 0 or (t["trend"] > 0) == (t["side"] == "LONG")
+GROUPS = {f"{k}": (lambda t, k=k: t["strat"] == k) for k in STR}
+GROUPS["A: sweep 3 mkts + orb5 QQQ"] = lambda t: (t["strat"] == "sweep_pd" and t["sym"] in ("QQQ", "GLD", "USO")) or (t["strat"] == "orb5" and t["sym"] == "QQQ")
+GROUPS["D: sweep_pd 7 mkts + trend"] = lambda t: t["strat"] == "sweep_pd" and trend_ok(t)
+rows = []
+for name, f in GROUPS.items():
+    L = [t for t in Y if f(t)]; A = [t for t in T if f(t)]
+    if not L:
+        continue
+    months = sorted({t["date"][:7] for t in L})
+    pm = sum(avg([t for t in L if t["date"][:7] == mm]) > 0 for mm in months)
+    ps, bl = lucid([t["pnl"] for t in L]) if len(L) >= 20 else (None, None)
+    rows.append((avg(L), name, L, A, pm, len(months), ps, bl))
+rows.sort(key=lambda r: -r[0])
+print(f"\n2026 so far: {days[0] if days else '-'} to {days[-1] if days else '-'} · 1st half before {mid} · ranked by 2026 avg R\n")
+for a, name, L, A, pm, nm, ps, bl in rows:
+    h1, h2 = avg([t for t in L if t["date"] < mid]), avg([t for t in L if t["date"] >= mid])
+    flag = "  <- + both halves of 2026" if h1 > 0 and h2 > 0 else ""
+    luc = f"Lucid pass {ps*100:.0f}%/blow {bl*100:.0f}%" if ps is not None else "too few trades for Lucid"
+    print(f"{name:28} 2026: n={len(L):4} ({len(L)/weeks:4.1f}/wk) win={sum(t['pnl'] > 0 for t in L)/len(L)*100:3.0f}% avg={a:+.3f}R ${sum(t['pnl'] for t in L):+9,.0f}{flag}")
+    print(f"{'':28}       1st half {h1:+.3f}R · 2nd half {h2:+.3f}R · +months {pm}/{nm} · {luc} · full 2 yrs {avg(A):+.3f}R")
+print("\nOnly 11 months of data: a strategy needs + in both halves AND a sensible full-2-year number to be trusted.")
+print("We're ranking 17 rows, so the top one is partly luck. A big gap between 2026 and 2 years = possibly a new market, or noise.")
