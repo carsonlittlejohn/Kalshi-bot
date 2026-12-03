@@ -126,6 +126,13 @@ def fetch_bars(sym, start, end, feed):
             return out
         time.sleep(0.35)
 
+def write_json(path, obj):
+    """Write to a temp file, then swap it in, so nothing ever reads a half-written file."""
+    tmp = f"{path}.tmp{os.getpid()}{threading.get_ident()}"
+    with open(tmp, "w") as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
 def load_history(sym):
     path = os.path.join(DATA, f"bars2_{sym}.json")
     bars = []
@@ -141,8 +148,7 @@ def load_history(sym):
         bars += [b for b in new if not bars or b[0] > bars[-1][0]]
         cutoff = (end - timedelta(days=BACKTEST_DAYS)).timestamp()
         bars = [b for b in bars if b[0] >= cutoff]
-        with open(path, "w") as f:
-            json.dump(bars, f)
+        write_json(path, bars)
     return bars
 
 
@@ -1107,8 +1113,7 @@ def dedupe(trades):
     return out
 
 def save_live():
-    with open(LIVE_FILE, "w") as f:
-        json.dump(LIVE["trades"], f)
+    write_json(LIVE_FILE, LIVE["trades"])
 
 def live_loop(hist):
     try:
@@ -1158,8 +1163,7 @@ FULL_FILE = os.path.join(DATA, "lab_fulldata.json")
 FULL = {}                     # date -> list of trades the bot makes on that day's full (SIP) data
 
 def save_full():
-    with open(FULL_FILE, "w") as f:
-        json.dump(FULL, f)
+    write_json(FULL_FILE, FULL)
 
 def replay_full(day):
     """Re-trade one finished day on full market data (SIP) with the bot's own code, 45 trading days of warm-up.
