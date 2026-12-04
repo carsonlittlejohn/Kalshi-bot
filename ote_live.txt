@@ -1,0 +1,54 @@
+# ict_ote on the SAME days the lab's live paper bot has been trading, next to every other strategy.
+# Replays those days on full market data (SIP) with the bot's own code (45 trading days of warm-up first),
+# so every strategy is scored the same way, on the same charts. Usage: python3 ote_live.py
+import json, os, sys
+for ln in (open("/opt/kalshi/smc.env") if os.path.exists("/opt/kalshi/smc.env") else []):
+    if "=" in ln and not ln.strip().startswith("#"):
+        k, v = ln.strip().split("=", 1); os.environ.setdefault(k.replace("export ", "").strip(), v.strip().strip('"').strip("'"))
+sys.path.insert(0, "/opt/kalshi")
+os.chdir("/opt/kalshi")
+import smc_bot as m
+LIVE = json.load(open("data/lab_live_trades.json"))
+DAYS = sorted({t["date"] for t in LIVE})
+if not DAYS:
+    sys.exit("No live paper days yet.")
+STR = list(dict.fromkeys(list(m.STRATS) + ["ict_ote"]))
+m.STRATS = STR
+MK = [s for s in ["QQQ", "GLD", "USO", "SPY", "IWM", "DIA", "SLV"] if os.path.exists(f"data/bars2_{s}.json")]
+print(f"Replaying {DAYS[0]} to {DAYS[-1]} ({len(DAYS)} days) on full data · {len(MK)} markets · ${m.RISK_DOLLARS:.0f} risk", flush=True)
+T = []
+for s in MK:
+    B = json.load(open(f"data/bars2_{s}.json"))
+    days = sorted({m.et_date(b[0]) for b in B if m.RTH_A <= m.et_min(b[0]) < m.RTH_B})
+    if DAYS[0] not in days:
+        print(f"  {s}: saved bars don't reach {DAYS[0]}"); continue
+    start = days[max(0, days.index(DAYS[0]) - 45)]
+    cx = m.Ctx(s, record=False)
+    for b in B:
+        if start <= m.et_date(b[0]) <= DAYS[-1]:
+            cx.process(b)
+    T += [t for tr in cx.traders for t in tr.trades if t["date"] in DAYS]
+    print(f"  {s} done", flush=True)
+    del B
+
+def line(name, X):
+    if not X:
+        return f"{name:12} {'–':>6}"
+    w = sum(t["pnl"] > 0 for t in X)
+    return f"{name:12} {len(X):6} {w:3}-{len(X)-w:<3} {w/len(X)*100:4.0f}% {sum(t['R'] for t in X)/len(X):+6.2f} {sum(t['pnl'] for t in X):+9.0f}"
+print(f"\n{'strategy':12} {'trades':>6} {'W-L':>7} {'win%':>5} {'avg R':>6} {'$':>9}   (full data, same days)      live paper said")
+rank = sorted(STR, key=lambda k: -sum(t["pnl"] for t in T if t["strat"] == k))
+for k in rank:
+    X = [t for t in T if t["strat"] == k]
+    Lv = [t for t in LIVE if t["strat"] == k]
+    lv = f"{len(Lv)} trades {sum(t['pnl'] for t in Lv):+.0f}" if Lv else ("not live yet" if k == "ict_ote" else "–")
+    print(line(k + (" ★" if k == "ict_ote" else ""), X) + f"   {lv}")
+O = sorted([t for t in T if t["strat"] == "ict_ote"], key=lambda t: t["t_fill"])
+if O:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    ET = ZoneInfo("America/New_York")
+    print("\nict_ote trades:")
+    for t in O:
+        print(f"  {t['date']} {datetime.fromtimestamp(t['t_fill'], ET):%H:%M} {t['sym']:4} {t['side']:5} {t['R']:+5.2f}R ${t['pnl']:+6.0f}  {t.get('src', '')[:48]}")
+print("\nA handful of days is a first look, not proof. The 2-year ote_test is what decides.")
