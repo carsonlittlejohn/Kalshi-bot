@@ -118,7 +118,9 @@ def s_late_far(c):
     return s_late_leader(c)
 
 STRATEGIES = {"late_leader": s_late_leader, "late_stop50": s_late_leader, "late_stop20": s_late_leader,
-              "late_far": s_late_far, "momentum_55": s_momentum_55}
+              "late_far": s_late_far, "momentum_55": s_momentum_55, "late_tp95": s_late_leader}
+# Take-profit (paper + live): same trades as late_leader, but sell as soon as our side's bid reaches this many cents.
+TAKES = {"late_tp95": 95}
 # Stop-loss test (paper): strategy name -> cents. Empty = no stops.
 STOPS = {"late_stop50": ("abs", 50),   # same trades as late_leader; sell if our side's bid falls to 50c or less
          "late_stop20": 20}             # same trades; sell if our side's bid falls 20c below what we paid
@@ -392,6 +394,24 @@ def recorder():
                         tr_["exit"] = bid
                         tr_["pnl"] = round(tr_["contracts"] * bid / 100 - tr_["cost"] - tr_["fee"], 2)
                         tr_["result"] = "cut"
+                # ---- take-profit (paper + real money) ----
+                for book, real in ((paper, False), (live_trades if LIVE else [], True)):
+                    for tr_ in book:
+                        tp = TAKES.get(tr_["strategy"])
+                        if not tp or tr_["ticker"] != tk or tr_.get("result") is not None:
+                            continue
+                        bid = mk["yes_bid"] if tr_["side"] == "yes" else mk.get("no_bid")
+                        if bid is None and tr_["side"] == "no" and mk["yes_ask"] is not None:
+                            bid = round(100 - mk["yes_ask"], 1)
+                        if bid is None or bid < tp:
+                            continue
+                        try:
+                            n = live_sell(tr_, bid) if real else tr_["contracts"]
+                        except Exception as e:
+                            state["live_status"] = f"LIVE TAKE-PROFIT ERROR: {e}"; n = 0
+                        if n:
+                            tr_["fee"] = round(tr_["fee"] + fee_dollars(n, bid), 2); tr_["exit"] = bid
+                            tr_["pnl"] = round(n * bid / 100 - tr_["cost"] - tr_["fee"], 2); tr_["result"] = "took"
                 # ---- stop-losses (real money) ----
                 if LIVE:
                     for tr_ in live_trades:
@@ -459,7 +479,7 @@ def ledger_stats(trades):
     for name in list(STRATEGIES) if trades is paper else sorted({t["strategy"] for t in trades}):
         ts_ = [t for t in trades if t["strategy"] == name]
         done = [t for t in ts_ if t["result"]]
-        wins = sum(t["result"] == "win" for t in done)
+        wins = sum(t["result"] == "win" or (t["result"] == "took" and (t["pnl"] or 0) > 0) for t in done)
         pnl = sum(t["pnl"] for t in done)
         contracts = sum(t["contracts"] for t in done)
         fees = sum(t["fee"] for t in done)
@@ -692,7 +712,7 @@ function fx(S){const R=(S.paper.recent||[]).concat(S.live&&S.live.on?(S.live.rec
    cap(`IN · ${L.map(z=>z.strategy).join(' · ')} · ${up?'▲ UP':'▼ DOWN'} @ ${Math.round(t.price)}¢ · ${t.contracts} contracts${t.live?' · REAL MONEY':''}`);tone(520,.12,'triangle');setTimeout(()=>tone(780,.16,'triangle'),120)}
   L.forEach(z=>ORB.seen.add(key(z)));
   const newly=L.filter(z=>z.result&&!ORB.res[key(z)]);
-  if(newly.length){const w=newly[0].result==='win',sum=newly.reduce((a,z)=>a+(z.pnl||0),0);outComet(g,t.live?'#facc15':w?'#22c55e':'#ef4444');
+  if(newly.length){const w=newly[0].result==='win'||(newly[0].result==='took'&&(newly[0].pnl||0)>0),sum=newly.reduce((a,z)=>a+(z.pnl||0),0);outComet(g,t.live?'#facc15':w?'#22c55e':'#ef4444');
    cap(`OUT · ${w?'WIN':newly[0].result==='cut'?'CUT':'LOSS'} ${sum>=0?'+':'−'}$${Math.abs(sum).toFixed(2)} · ${newly.map(z=>z.strategy).join(' · ')}`);
    if(w)[660,880,1100].forEach((f,i)=>setTimeout(()=>tone(f,.18),i*110));else tone(220,.35,'sawtooth')}
   L.forEach(z=>ORB.res[key(z)]=z.result)})}
