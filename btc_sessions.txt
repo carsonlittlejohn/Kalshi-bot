@@ -1,11 +1,18 @@
 # BTC paper trades: during stock-market hours vs after hours vs overnight vs weekends (Central time).
-# Usage: python3 btc_sessions.py [contracts]      (default 5 = the $100 live setup)
+# Usage: python3 btc_sessions.py [contracts] [YYYY-MM-DD or today]   (default 5 contracts, all days)
 import json, sys
 from datetime import datetime
 from zoneinfo import ZoneInfo
 CT = ZoneInfo("America/Chicago")
 C = int(sys.argv[1]) if len(sys.argv) > 1 else 5
 P = [t for t in json.load(open("/opt/kalshi/data/paper_trades.json")) if t.get("result")]
+DAY = sys.argv[2] if len(sys.argv) > 2 else None
+if DAY == "today":
+    DAY = datetime.now(CT).strftime("%Y-%m-%d")
+if DAY:
+    P = [t for t in P if datetime.fromtimestamp(t["time"], CT).strftime("%Y-%m-%d") == DAY]
+    if not P:
+        sys.exit(f"No settled trades on {DAY}.")
 
 def session(ts):
     d = datetime.fromtimestamp(ts, CT)
@@ -19,7 +26,7 @@ def session(ts):
     return "3 overnight (11p-8:30a)"
 
 S = sorted({session(t["time"]) for t in P})
-strats = sorted({t["strategy"] for t in P})
+strats = sorted({t["strategy"] for t in P} - {"combo", "combo_stop10", "combo_stop15", "momentum", "previous"})   # skip retired ones
 first, last = min(t["time"] for t in P), max(t["time"] for t in P)
 print(f"Paper trades {datetime.fromtimestamp(first, CT):%b %d} to {datetime.fromtimestamp(last, CT):%b %d} · $ shown at {C} contracts per trade\n")
 for st in strats + ["ALL late (4 strategies)"]:
