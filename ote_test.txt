@@ -1,0 +1,77 @@
+# ICT + OTE test: liquidity sweep → structure shift → limit entry in the Fibonacci OTE zone of the move.
+# The bot's own code trades it on all 7 markets, 2 years of full (SIP) data, $250 risk, fees + slippage included.
+# Nearby settings are tested on purpose: entry at 62 / 70.5 / 79 % and target at the leg high / -27% / -62% extension.
+# sweep_pd (your current best) is run too, as the bar to beat. Scored on 2025 and 2026 separately + LucidPro 50K.
+import json, os, sys, random
+sys.path.insert(0, "/opt/kalshi"); sys.path.insert(0, ".")
+import smc_bot as m
+MK = [s for s in ["QQQ", "GLD", "USO", "SPY", "IWM", "DIA", "SLV"] if os.path.exists(f"data/bars2_{s}.json")]
+m.RISK_DOLLARS = 250.0
+DAYSEEN = set()
+
+def run(strat, fib=None, tgt=None, fvg=False):
+    if fib is not None:
+        m.ICTOTE.FIB, m.ICTOTE.TGT, m.ICTOTE.NEED_FVG = fib, tgt, fvg
+    m.STRATS = [strat]; T = []
+    for s in MK:                                   # one market in memory at a time (small server)
+        B = json.load(open(f"data/bars2_{s}.json"))
+        cx = m.Ctx(s, record=False)
+        for b in B:
+            cx.process(b)
+        if not DAYSEEN:
+            DAYSEEN.update(m.et_date(b[0]) for b in B if m.RTH_A <= m.et_min(b[0]) < m.RTH_B)
+        T += [t for tr in cx.traders for t in tr.trades]
+        del B
+    return T
+
+def evaluate(daily):
+    eq = peak = 0.0
+    for d in daily:
+        eq += d
+        if eq >= 3000: return "pass"
+        peak = max(peak, eq)
+        if eq <= min(peak - 2000, 100): return "blow"
+    return "open"
+
+ALLD = {}
+def show(label, T):
+    for y in ("2025", "2026"):
+        L = [t for t in T if t["date"].startswith(y)]
+        days = ALLD[y]
+        if not L:
+            print(f"  {label[:40]:40} {y}   no trades"); continue
+        by = {}
+        for t in L: by[t["date"]] = by.get(t["date"], 0.0) + t["pnl"]
+        daily = [max(by.get(d, 0.0), -1200.0) for d in days]
+        random.seed(3)
+        R = [evaluate(random.sample(daily, len(daily))) for _ in range(1500)]
+        S = [evaluate(daily[i:]) for i in range(len(daily))]
+        h = set(days[:len(days) // 2])
+        a = lambda v: sum(v) / len(v) if v else 0.0
+        r1 = a([t["R"] for t in L if t["date"] in h]); r2 = a([t["R"] for t in L if t["date"] not in h])
+        print(f"  {label[:40]:40} {y} {len(L):5} {sum(t['pnl'] > 0 for t in L)/len(L)*100:4.0f}% {a([t['R'] for t in L]):+6.2f} {r1:+6.2f} {r2:+6.2f} "
+              f"{sum(daily):+8.0f}  {R.count('pass')/len(R)*100:3.0f}%/{R.count('blow')/len(R)*100:3.0f}%  {S.count('pass')/len(S)*100:3.0f}%/{S.count('blow')/len(S)*100:3.0f}%", flush=True)
+
+hdr = f"  {'version':40} {'year':4} {'trds':>5} {'win':>4} {'avgR':>6} {'1st½':>6} {'2nd½':>6} {'year $':>8}  pass/blow  real-order"
+print("Running... (each version re-trades 2 years on 7 markets; about 1-2 minutes each)", flush=True)
+SP = run("sweep_pd")
+ALLD.update({y: sorted(d for d in DAYSEEN if d.startswith(y)) for y in ("2025", "2026")})
+print("\nBAR TO BEAT\n" + hdr)
+show("sweep_pd (current)", SP)
+print("\nICT + OTE: entry level x target\n" + hdr)
+base = None
+for fib in (0.62, 0.705, 0.79):
+    for tgt, tn in ((0.0, "leg high"), (0.27, "-27% ext"), (0.62, "-62% ext")):
+        T = run("ict_ote", fib, tgt)
+        if fib == 0.705 and tgt == 0.27: base = T
+        show(f"OTE {fib*100:.1f}% → {tn}", T)
+print("\nICT + OTE (70.5%, -27%) with extra ICT filters\n" + hdr)
+show("+ must have an FVG in the OTE zone", run("ict_ote", 0.705, 0.27, True))
+show("+ only with the 20-day trend", [t for t in base if t.get("trend", 0) == 0 or (t["trend"] > 0) == (t["side"] == "LONG")])
+show("+ previous-day sweeps only", [t for t in base if "previous-day" in t.get("src", "")])
+show("+ premarket sweeps only", [t for t in base if "premarket" in t.get("src", "")])
+print("""
+avgR = average result per trade in R (risk units). 1st½ / 2nd½ = each half of that year (both should be +).
+pass/blow = 1,500 reshuffled orders of that year's days · real-order = starting a LucidPro eval on each day.
+OTE is real only if: + in BOTH years and both halves, nearby settings agree (62/70.5/79 and the 3 targets
+aren't wildly different), and it beats sweep_pd or adds trades sweep_pd doesn't take.""")

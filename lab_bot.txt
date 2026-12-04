@@ -50,7 +50,8 @@ LUCID_PLAN     = env("LUCID_PLAN", "pro")
 RISK_DOLLARS   = env("RISK_DOLLARS", 350.0)
 STRATS         = [s.strip() for s in env("STRATS", "sweep_pd,tjr,silver_bul,ifvg,orb5,orb15,vwap_pb,sci_trend,gap_go,ema_cross,rsi2_mr,bb_mr,last30,noise_mom,tjr_rules").split(",") if s.strip()]
 STRATS_OFF     = [s.strip() for s in env("STRATS_OFF", "ifvg,sci_trend,gap_go,vwap_pb,noise_mom,rsi2_mr,silver_bul,last30,tjr").split(",") if s.strip()]
-STRATS         = [s for s in STRATS if s not in STRATS_OFF]   # turned off: lost on full data on Dec 3 (STRATS_OFF="" turns them back on)
+STRATS         = [s for s in STRATS if s not in STRATS_OFF]
+STRATS        += [s for s in env("STRATS_ADD", "ict_ote").split(",") if s.strip() and s not in STRATS]   # new strategies   # turned off: lost on full data on Dec 3 (STRATS_OFF="" turns them back on)
 SWEEP_RR       = env("SWEEP_RR", 2.0)          # sweep_pd target in R
 SWEEP_BE       = env("SWEEP_BE", 1)            # sweep_pd: 1 = move stop to break-even after break of structure
 ORB5_RR        = env("ORB5_RR", 10.0)          # orb5 target in R (else exits at day end)
@@ -864,9 +865,48 @@ class TJRRules(Strategy):
         return None
 
 
+class ICTOTE(Strategy):
+    """ICT Optimal Trade Entry: liquidity sweep (previous-day or premarket high/low) → market structure shift →
+    limit order in the 62–79% Fibonacci retracement of the displacement leg (70.5% sweet spot).
+    Stop just past the sweep extreme; target the -27% extension of the leg."""
+    name, windows, max_trades = "ict_ote", [("09:30", "11:30")], 2
+    FIB = env("OTE_FIB", 0.705)       # retracement entry (0.62 / 0.705 / 0.79)
+    TGT = env("OTE_TGT", 0.27)        # target = leg high + TGT x leg (0 = leg high, 0.27 = -27% ext, 0.62 = -62% ext)
+    NEED_FVG = env("OTE_FVG", False)  # require a fair value gap inside the OTE zone
+
+    def reset(self):
+        super().reset()
+        self.done = {1: set(), -1: set()}
+
+    def signal(self, cx, n, m):
+        for s in (1, -1):
+            pools = ([("previous-day low", cx.pdl), ("premarket low", cx.pml)] if s > 0 else
+                     [("previous-day high", -cx.pdh if cx.pdh is not None else None), ("premarket high", -cx.pmh if cx.pmh is not None else None)])
+            for nm, lvl in pools:
+                if lvl is not None and nm not in self.done[s] and cx.L(n, s) < lvl:
+                    self.done[s].add(nm)
+                    self.arm(cx, n, s, nm + " sweep")
+            if self.armed[s]:
+                r = self.choch(cx, n, s)
+                if r:
+                    lo, lo_i, hi, src = r
+                    leg = hi - lo
+                    if leg <= 0:
+                        continue
+                    entry = hi - self.FIB * leg
+                    if self.NEED_FVG:
+                        z_lo, z_hi = hi - 0.79 * leg, hi - 0.62 * leg
+                        if not any(bot <= z_hi and top >= z_lo for j, bot, top in cx.fvgs_up(s, lo_i + 2, n)):
+                            continue
+                    return {"s": s, "entry": entry, "stop": lo - self.buf(cx, n), "target": hi + self.TGT * leg,
+                            "src": f"{src} → shift → OTE {self.FIB * 100:.1f}% pullback", "wait": 30}
+        return None
+
+
 STRATEGIES = {k.name: k for k in (SweepPD, TJR, SilverBullet, IFVG, ORB5, ORB15, VWAPPullback, SciTrend, GapGo,
-                                  EMACross, RSI2, BBRevert, Last30, NoiseMom, TJRRules)}
+                                  EMACross, RSI2, BBRevert, Last30, NoiseMom, TJRRules, ICTOTE)}
 ABOUT = {
+    "ict_ote": "ICT OTE: previous-day/premarket high or low swept → structure shift → limit at the 70.5% retracement of the move. Stop past the sweep, target −27% extension. 9:30–11:30.",
     "sweep_pd": "Previous-day high/low sweep → 1m change of character → FVG midpoint in discount. 2R. 9:30–11:30.",
     "tjr": "TJR: premarket or previous-day high/low sweep → break of structure → entry at the FVG edge. 2R. 9:30–11:30.",
     "silver_bul": "ICT Silver Bullet: 10–11 AM and 2–3 PM only. Recent 1m swing swept → shift → enter the new FVG. 2R.",
