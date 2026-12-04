@@ -1,0 +1,78 @@
+# Profit-lock test: once a trade is well in profit, don't let it turn into a loss.
+# Uses the live paper bot's REAL trades and the 5-second price recording (data/ticks.csv) to replay what our
+# position was worth every 5 seconds after entry. Exits sell at the bid and pay Kalshi's fee again.
+# Usage: python3 lock_test.py [strategy ...]     (default: the 4 late strategies)
+import csv, json, math, sys
+from datetime import datetime
+WANT = sys.argv[1:] or ["late_leader", "late_stop50", "late_stop20", "late_far"]
+fee = lambda c: math.ceil(round(0.07 * 100 * (c / 100) * (1 - c / 100) * 100, 6)) / 100   # $ per 100 contracts
+P = [t for t in json.load(open("/opt/kalshi/data/paper_trades.json")) if t["strategy"] in WANT and t.get("result")]
+tick = {}
+with open("/opt/kalshi/data/ticks.csv") as f:
+    for r in csv.DictReader(f):
+        try:
+            ts = datetime.fromisoformat(r["time_utc"]).timestamp()
+            tick.setdefault(r["ticker"], []).append((ts, float(r["yes_bid"]) if r["yes_bid"] else None,
+                                                     float(r["yes_ask"]) if r["yes_ask"] else None))
+        except Exception:
+            pass
+
+def path(t):
+    """Our side's bid (what we could sell at) every 5 s after entry."""
+    out = []
+    for ts, yb, ya in tick.get(t["ticker"], []):
+        if ts <= t["time"]:
+            continue
+        bid = yb if t["side"] == "yes" else (100 - ya if ya is not None else None)
+        if bid is not None:
+            out.append(bid)
+    return out
+
+def hold(t):  # what actually happened (settle, or the strategy's own stop)
+    return t["pnl"] / t["contracts"] * 100
+
+RULES = {
+    "hold (what the bot does now)": None,
+    "once bid hits 90, sell if it falls back to entry+5": ("lock", 90, 5),
+    "once bid hits 95, sell if it falls back to entry+5": ("lock", 95, 5),
+    "once bid hits 90, sell if it falls back to entry+10": ("lock", 90, 10),
+    "once bid hits 90, sell if it drops 5 below its high": ("trail", 90, 5),
+    "once bid hits 90, sell if it drops 10 below its high": ("trail", 90, 10),
+    "once bid hits 95, sell if it drops 5 below its high": ("trail", 95, 5),
+    "just sell as soon as bid hits 95": ("take", 95, 0),
+    "just sell as soon as bid hits 97": ("take", 97, 0),
+}
+
+def play(t, rule):
+    if rule is None:
+        return hold(t), None
+    kind, arm, k = rule
+    px = t["price"]; hi = 0; armed = False
+    for bid in path(t):
+        hi = max(hi, bid)
+        if bid >= arm:
+            armed = True
+            if kind == "take":
+                return bid - px - fee(px) - fee(bid), "sold"
+        if armed:
+            lvl = px + k if kind == "lock" else hi - k
+            if bid <= lvl and bid > 0:
+                return bid - px - fee(px) - fee(bid), "sold"
+    return hold(t), None
+
+have = [t for t in P if path(t)]
+print(f"{len(have)} of {len(P)} settled late trades have 5-second price history ({', '.join(WANT)})\n")
+print(f"{'rule':52} {'c/contract':>10} {'vs hold':>8} {'sold early':>10} {'losers saved':>12} {'winners cut':>11}")
+base = sum(hold(t) for t in have) / len(have)
+for name, rule in RULES.items():
+    res = [play(t, rule) for t in have]
+    avg = sum(r[0] for r in res) / len(res)
+    sold = [(t, r) for t, r in zip(have, res) if r[1]]
+    saved = sum(1 for t, r in sold if t["result"] != "win")
+    cut = sum(1 for t, r in sold if t["result"] == "win")
+    print(f"{name:52} {avg:+9.2f}c {avg - base:+7.2f}c {len(sold):10} {saved:12} {cut:11}")
+print("""
+c/contract = average profit per contract after all fees. 'losers saved' = trades that ended as losses (or stop cuts)
+but this rule sold them in profit first. 'winners cut' = trades that would have paid 100 but this rule sold early.
+A rule is worth adding only if it beats hold clearly AND its neighbors (90 vs 95, 5 vs 10) agree. Few days of data, so
+treat small differences (under ~1c) as noise.""")
