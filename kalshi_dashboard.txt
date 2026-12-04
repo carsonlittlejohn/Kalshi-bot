@@ -527,6 +527,56 @@ def snapshot():
         }
 
 
+# ============================ trade replays ============================
+_REPLAY = {}
+def replay_list():
+    """Every window the bot traded (paper + real), newest first, with each strategy's entry and result."""
+    with lock:
+        T = [dict(t, live=False) for t in paper] + [dict(t, live=True) for t in live_trades]
+        W = {k: {kk: w.get(kk) for kk in ("close", "target", "final", "result")} for k, w in windows.items()}
+    G = {}
+    for t in T:
+        g = G.setdefault(t["ticker"], {"ticker": t["ticker"], "time": t["time"], "trades": [], **W.get(t["ticker"], {})})
+        g["time"] = min(g["time"], t["time"])
+        g["trades"].append({k: t.get(k) for k in ("strategy", "side", "price", "contracts", "result", "pnl", "exit", "time", "live")})
+    out = sorted(G.values(), key=lambda g: -g["time"])[:400]
+    for g in out:
+        g["pnl"] = round(sum(x["pnl"] or 0 for x in g["trades"] if not x["live"]), 2)
+    return out
+
+def replay_window(tk):
+    """The 5-second recording of one window: BTC price, target, and the YES bid/ask."""
+    if tk in _REPLAY:
+        return _REPLAY[tk]
+    rows, target = [], None
+    needle = "," + tk + ","
+    try:
+        with open(TICK_FILE) as f:
+            for ln in f:
+                if needle not in ln:
+                    continue
+                c = ln.rstrip("\n").split(",")
+                try:
+                    t = datetime.fromisoformat(c[0]).timestamp()
+                except Exception:
+                    continue
+                num = lambda x: float(x) if x not in ("", None) else None
+                target = num(c[4]) or target
+                rows.append([t, num(c[1]), num(c[5]), num(c[6])])
+    except FileNotFoundError:
+        pass
+    with lock:
+        w = windows.get(tk, {})
+        info = {k: w.get(k) for k in ("close", "open", "target", "final", "result")}
+        trades = [dict({k: t.get(k) for k in ("strategy", "side", "price", "contracts", "result", "pnl", "exit", "time")}, live=lv)
+                  for lv, book in ((False, paper), (True, live_trades)) for t in book if t["ticker"] == tk]
+    d = {"ticker": tk, "rows": rows, "target": info.get("target") or target, **{k: info.get(k) for k in ("close", "open", "final", "result")},
+         "trades": trades}
+    if info.get("result"):
+        _REPLAY[tk] = d
+    return d
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -548,6 +598,14 @@ class H(BaseHTTPRequestHandler):
             return
         if self.path.startswith("/api/state"):
             body, ctype = json.dumps(snapshot()).encode(), "application/json"
+        elif self.path.startswith("/api/replays"):
+            body, ctype = json.dumps(replay_list()).encode(), "application/json"
+        elif self.path.startswith("/api/replay"):
+            from urllib.parse import unquote
+            tk = unquote(self.path.split("tk=")[-1].split("&")[0]) if "tk=" in self.path else ""
+            body, ctype = json.dumps(replay_window(tk)).encode(), "application/json"
+        elif self.path.startswith("/replay"):
+            body, ctype = REPLAY_PAGE.encode(), "text/html; charset=utf-8"
         else:
             body, ctype = PAGE.encode(), "text/html; charset=utf-8"
         self.send_response(200)
@@ -593,7 +651,7 @@ canvas{width:100%;display:block}
 <div>
 <div class="p" id="orbp"><h3>BOT CORE</h3><canvas id="orb" style="width:100%;height:320px;display:block"></canvas><div id="orbcap" class="mute" style="text-align:center;min-height:1.4em;font-size:13px"></div></div>
 <div class="p"><h3>THIS WINDOW · BTC vs TARGET</h3><canvas id="ch" height="260"></canvas></div>
-<div class="p"><h3>PAPER BOT · <span id="pc"></span> CONTRACTS PER TRADE · REAL ASK + REAL FEES</h3><div class="tw"><table id="pt"></table></div>
+<div class="p"><h3>PAPER BOT · <span id="pc"></span> CONTRACTS PER TRADE · REAL ASK + REAL FEES</h3><a href="/replay" style="display:inline-block;margin:0 0 8px;padding:8px 12px;border-radius:8px;background:#5eead4;color:#07090d;font-weight:700;text-decoration:none">Trade replays →</a><div class="tw"><table id="pt"></table></div>
 <div class="mute" style="font-size:11px;margin-top:6px">¢/contract is profit per contract after fees. A strategy needs hundreds of trades with a positive number before it means anything.</div>
 <h3 style="margin-top:12px">LATEST PAPER TRADES</h3><div class="tw"><table id="pr"></table></div></div>
 <div class="p"><h3>LIVE TRADING <span class="tag" id="lt">OFF</span></h3><div id="ls" class="mute"></div><div class="tw"><table id="lr"></table></div></div>
@@ -720,6 +778,69 @@ async function poll(){try{const r=await fetch('/api/state',{cache:'no-store'});S
 poll();setInterval(poll,3000);setInterval(clock,1000);addEventListener('resize',()=>{chart();ring()});
 }
 </script></body></html>"""
+
+REPLAY_PAGE = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BTC trade replays</title>
+<style>
+:root{--bg:#07090d;--panel:#0d1117;--line:#1c2430;--ink:#d7e2ee;--mute:#6f7f93;--up:#22c55e;--dn:#ef4444;--acc:#5eead4;--warn:#facc15}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 ui-monospace,Consolas,monospace}
+.wrap{max-width:760px;margin:auto;padding:12px}a{color:var(--acc)}
+.p{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:12px}
+h3{margin:0 0 8px;font-size:12px;color:var(--acc);letter-spacing:.04em}.mute{color:var(--mute)}.up{color:var(--up)}.dn{color:var(--dn)}
+.row{display:flex;justify-content:space-between;gap:8px;padding:10px 4px;border-bottom:1px solid var(--line);cursor:pointer}
+.row:active{background:#111823}select{background:#0a0e14;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit}
+canvas{width:100%;display:block}
+</style></head><body><div class="wrap">
+<div style="display:flex;justify-content:space-between;margin-bottom:10px"><a href="/">← BTC dashboard</a><span class="mute" id="cnt"></span></div>
+<div class="p" id="det" style="display:none"></div>
+<div class="p"><h3>TRADED WINDOWS · TAP ONE TO REPLAY IT</h3>
+<select id="f"><option value="">all strategies</option></select> <label class="mute"><input type="checkbox" id="lo"> real money only</label>
+<div id="list" style="margin-top:8px">Loading...</div></div>
+<script>
+{
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const hm=t=>new Date(t*1000).toLocaleString([], {month:'2-digit',day:'2-digit',hour:'numeric',minute:'2-digit'});
+const usd=v=>(v>=0?'+':'−')+'$'+Math.abs(v).toFixed(2);
+const RC={win:'up',took:'up',loss:'dn',cut:'dn'};
+let L=[];
+async function load(){L=await (await fetch('/api/replays',{cache:'no-store'})).json();
+ const S=[...new Set(L.flatMap(g=>g.trades.map(t=>t.strategy)))].sort();$('f').innerHTML='<option value="">all strategies</option>'+S.map(s=>`<option>${esc(s)}</option>`).join('');list()}
+function list(){const f=$('f').value,lo=$('lo').checked;
+ const G=L.filter(g=>g.trades.some(t=>(!f||t.strategy===f)&&(!lo||t.live)));$('cnt').textContent=G.length+' windows';
+ $('list').innerHTML=G.map(g=>{const T=g.trades.filter(t=>(!f||t.strategy===f)&&(!lo||t.live));const p=T.reduce((a,t)=>a+(t.pnl||0),0),open=T.some(t=>!t.result);
+  return `<div class="row" data-t="${esc(g.ticker)}"><div><div>${hm(g.time)} · <b class="${T[0].side==='yes'?'up':'dn'}">${T[0].side==='yes'?'▲ UP':'▼ DOWN'}</b> @ ${Math.round(T[0].price)}¢</div>
+  <div class="mute" style="font-size:12px">${T.map(t=>esc(t.strategy)+(t.live?' (REAL)':'')).join(' · ')}</div></div>
+  <div style="text-align:right">${open?'<span class="mute">open</span>':`<b class="${p>=0?'up':'dn'}">${usd(p)}</b>`}<div class="mute" style="font-size:12px">${T.map(t=>t.result||'…').join(' · ')}</div></div></div>`}).join('')||'<span class="mute">No trades yet.</span>'}
+$('f').onchange=list;$('lo').onchange=list;
+document.addEventListener('click',e=>{const r=e.target.closest('.row');if(r)show(r.dataset.t)});
+async function show(tk){const d=await (await fetch('/api/replay?tk='+encodeURIComponent(tk),{cache:'no-store'})).json();
+ const T=d.trades;const side=T[0]?.side||'yes';
+ $('det').style.display='block';
+ $('det').innerHTML=`<h3>REPLAY · ${esc(tk)}</h3>
+ <div class="mute" style="font-size:12px">Target ${d.target?'$'+d.target.toLocaleString():'–'} · closed ${d.close?hm(d.close):'–'} · final ${d.final?'$'+Number(d.final).toLocaleString():'–'} · settled <b class="${d.result==='yes'?'up':'dn'}">${d.result?(d.result==='yes'?'UP':'DOWN'):'not yet'}</b></div>
+ <div style="margin:8px 0 2px;font-size:12px" class="mute">BTC price vs the target (dashed). Vertical lines = when each strategy bought.</div><canvas id="c1" height="190"></canvas>
+ <div style="margin:10px 0 2px;font-size:12px" class="mute">Price of our side (${side==='yes'?'UP':'DOWN'}), 0–100¢. Dots = buys, ✕ = early exits (stop or take-profit).</div><canvas id="c2" height="170"></canvas>
+ <table style="width:100%;font-size:12px;margin-top:8px;border-collapse:collapse">${T.map(t=>`<tr><td>${esc(t.strategy)}${t.live?' <b class="up">REAL</b>':''}</td><td>${new Date(t.time*1000).toLocaleTimeString([], {hour:'numeric',minute:'2-digit',second:'2-digit'})}</td><td>${t.contracts}× @ ${Number(t.price).toFixed(0)}¢</td><td>${t.exit!=null?'out @ '+t.exit+'¢':''}</td><td class="${RC[t.result]||'mute'}">${t.result||'open'}</td><td class="${(t.pnl||0)>=0?'up':'dn'}">${t.pnl!=null?usd(t.pnl):''}</td></tr>`).join('')}</table>
+ ${d.rows.length?'':'<div class="mute">No 5-second recording for this window (it may be older than the recording file).</div>'}`;
+ draw(d,side);$('det').scrollIntoView({behavior:'smooth'})}
+function setup(c){const r=devicePixelRatio||1,W=c.clientWidth,H=c.height;c.width=W*r;c.height=H*r;c.style.height=H+'px';const x=c.getContext('2d');x.scale(r,r);return [x,W,H]}
+function draw(d,side){const R=d.rows.filter(r=>r[1]);if(!R.length)return;
+ const t0=R[0][0],t1=Math.max(R[R.length-1][0],d.close||0),X=(t,W)=>8+(t-t0)/(t1-t0||1)*(W-56);
+ {const [x,W,H]=setup($('c1'));const ps=R.map(r=>r[1]).concat(d.target?[d.target]:[]);let lo=Math.min(...ps),hi=Math.max(...ps);const pad=(hi-lo)*.1||10;lo-=pad;hi+=pad;const Y=v=>H-14-(v-lo)/(hi-lo)*(H-28);
+  if(d.target){x.strokeStyle='#facc15';x.setLineDash([5,4]);x.beginPath();x.moveTo(8,Y(d.target));x.lineTo(W-48,Y(d.target));x.stroke();x.setLineDash([]);x.fillStyle='#facc15';x.font='10px ui-monospace';x.fillText('target',W-46,Y(d.target)+3)}
+  x.strokeStyle='#5eead4';x.lineWidth=1.6;x.beginPath();R.forEach((r,i)=>{i?x.lineTo(X(r[0],W),Y(r[1])):x.moveTo(X(r[0],W),Y(r[1]))});x.stroke();
+  d.trades.forEach(t=>{x.strokeStyle=t.side==='yes'?'#22c55e':'#ef4444';x.globalAlpha=.6;x.beginPath();x.moveTo(X(t.time,W),6);x.lineTo(X(t.time,W),H-8);x.stroke();x.globalAlpha=1});
+  x.fillStyle='#6f7f93';x.font='10px ui-monospace';x.fillText('$'+Math.round(hi).toLocaleString(),W-46,12);x.fillText('$'+Math.round(lo).toLocaleString(),W-46,H-4)}
+ {const [x,W,H]=setup($('c2'));const Y=v=>H-10-v/100*(H-20);
+  x.strokeStyle='#1c2430';[0,25,50,75,100].forEach(v=>{x.beginPath();x.moveTo(8,Y(v));x.lineTo(W-48,Y(v));x.stroke();x.fillStyle='#6f7f93';x.font='10px ui-monospace';x.fillText(v+'¢',W-44,Y(v)+3)});
+  const pts=d.rows.map(r=>[r[0],side==='yes'?r[2]:(r[3]!=null?100-r[3]:null)]).filter(p=>p[1]!=null);
+  x.strokeStyle='#e2e8f0';x.lineWidth=1.4;x.beginPath();pts.forEach((p,i)=>{i?x.lineTo(X(p[0],W),Y(p[1])):x.moveTo(X(p[0],W),Y(p[1]))});x.stroke();
+  d.trades.forEach(t=>{x.fillStyle=t.live?'#facc15':'#22c55e';x.beginPath();x.arc(X(t.time,W),Y(t.price),4,0,7);x.fill();
+   if(t.exit!=null&&(t.result==='cut'||t.result==='took')){const ex=pts.find(p=>Math.abs(p[1]-t.exit)<0.6&&p[0]>t.time);const xx=ex?X(ex[0],W):X(t1,W);x.strokeStyle=t.result==='took'?'#22c55e':'#ef4444';x.lineWidth=2;x.beginPath();x.moveTo(xx-4,Y(t.exit)-4);x.lineTo(xx+4,Y(t.exit)+4);x.moveTo(xx+4,Y(t.exit)-4);x.lineTo(xx-4,Y(t.exit)+4);x.stroke()}})}}
+load();
+}
+</script></div></body></html>"""
 
 
 if __name__ == "__main__":
