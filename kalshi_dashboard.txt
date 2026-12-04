@@ -41,6 +41,7 @@ LIVE_CONTRACTS  = env("LIVE_CONTRACTS", 5)    # contracts per live trade, per st
 LIVE_STOP_EACH  = env("LIVE_STOP_EACH", 5.0)  # $: a strategy stops for the day once IT is down this much (Central-time day)
 LIVE_STOP_OVERRIDES = {k.strip(): float(v) for k, v in (x.split(":") for x in env("LIVE_STOP_OVERRIDES", "late_stop50:10").split(",") if ":" in x)}
 stop_for = lambda name: LIVE_STOP_OVERRIDES.get(name, LIVE_STOP_EACH)   # late_stop50 gets $10, the rest $5
+LIVE_HOURS      = env("LIVE_HOURS", "08:30-23:00")   # real-money trading window, Central time ("" = 24/7). Paper always runs 24/7.
 LIVE_SLIP       = env("LIVE_SLIP", 1)         # cents above the signal price the bot will pay (limit order, never more)
 LIVE_MAX_TRADES_PER_DAY = env("LIVE_MAX_TRADES_PER_DAY", 200)
 LIVE_MAX_DAILY_LOSS     = env("LIVE_MAX_DAILY_LOSS", 20.0)   # $: whole account stops for the day past this
@@ -247,7 +248,19 @@ def live_can_trade():
         return False
     return True
 
+def live_hours_ok():
+    if not LIVE_HOURS:
+        return True
+    a, b = LIVE_HOURS.split("-")
+    now = datetime.now(_CT)
+    m = now.hour * 60 + now.minute
+    hm_ = lambda x: int(x.split(":")[0]) * 60 + int(x.split(":")[1])
+    return hm_(a) <= m < hm_(b)
+
 def live_order(ticker, side, price, name=None):
+    if not live_hours_ok():
+        state["live_status"] = f"outside trading hours ({LIVE_HOURS} Central) · paper keeps running"
+        return None
     if not live_can_trade():
         return None
     if name and live_strat_down(name) >= stop_for(name):
@@ -521,7 +534,7 @@ def snapshot():
             "windows": [{k: w.get(k) for k in ("ticker", "open", "close", "target", "final", "result", "yes_open", "live")} for w in ws[-700:]],
             "paper": {"stats": ledger_stats(paper), "recent": paper[-12:][::-1], "contracts": PAPER_CONTRACTS},
             "live": {"on": LIVE, "strategy": ", ".join(LIVE_STRATEGIES), "status": state["live_status"],
-                     "contracts": LIVE_CONTRACTS, "stop_each": LIVE_STOP_EACH, "stops": {n: stop_for(n) for n in LIVE_STRATEGIES}, "slip": LIVE_SLIP,
+                     "contracts": LIVE_CONTRACTS, "hours": LIVE_HOURS or "24/7", "stop_each": LIVE_STOP_EACH, "stops": {n: stop_for(n) for n in LIVE_STRATEGIES}, "slip": LIVE_SLIP,
                      "fills": fill_stats(), "today": {n: round(-live_strat_down(n), 2) for n in LIVE_STRATEGIES} if LIVE else {},
                      "stats": ledger_stats(live_trades), "recent": live_trades[-8:][::-1]},
         }
@@ -717,7 +730,7 @@ function render(){if(!S)return;const m=S.market,st=S.stats;
   return `<tr><td>${hm(w.close)}</td><td>${usd(w.target)}</td><td>${usd(w.final)}</td><td class="${d==null?'':d>=0?'up':'dn'}">${d==null?'':(d>=0?'+':'')+d.toFixed(0)}</td><td class="${w.result==='yes'?'up':'dn'}">${w.result==='yes'?'UP':'DOWN'}</td></tr>`}).join('');
  $('pc').textContent=S.paper.contracts;$('pt').innerHTML=stratTable(S.paper.stats);$('pr').innerHTML=tradeRows(S.paper.recent,true);
  const L=S.live;$('lt').textContent=L.on?'ON · REAL MONEY':'OFF';$('lt').className='tag'+(L.on?' on':'');
- const FQ=L.fills;$('ls').innerHTML=L.on?`Strategies: ${esc(L.strategy)} · ${L.contracts} contracts each · daily stops: ${Object.entries(L.stops||{}).map(([k,v])=>`${esc(k)} −$${v}`).join(', ')} · ${esc(L.status)}<br>`+
+ const FQ=L.fills;$('ls').innerHTML=L.on?`Strategies: ${esc(L.strategy)} · ${L.contracts} contracts each · trades ${esc(L.hours)} Central · daily stops: ${Object.entries(L.stops||{}).map(([k,v])=>`${esc(k)} −$${v}`).join(', ')} · ${esc(L.status)}<br>`+
  `Today: ${Object.entries(L.today||{}).map(([k,v])=>`${esc(k)} <span class="${v>=0?'up':'dn'}">${v>=0?'+':'−'}$${Math.abs(v).toFixed(2)}</span>`).join(' · ')}<br>`+
  (FQ?`Fills: got ${FQ.fill_rate}% of contracts asked · paid ${FQ.extra_c>=0?'+':''}${FQ.extra_c}¢ vs paper price on average · ${FQ.missed} orders got nothing (price ran away). Under +2¢ = fine to size up; near +4¢ = you've hit the ceiling.`:'Fills: no real orders yet.')
  :'Off. Paper results only.';
