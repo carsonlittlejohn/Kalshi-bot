@@ -1,0 +1,78 @@
+# Is the backtest broken? Compare the LIVE paper bot with the BACKTEST on the exact same 15-min windows.
+# First refresh the backtest data for the last few days:  python3 btc_backfill.py 7
+# Then:  python3 btc_compare.py [strategy]      (default late_leader)
+import json, math, os, sys, datetime as dt
+from zoneinfo import ZoneInfo
+CT = ZoneInfo("America/Chicago")
+S = sys.argv[1] if len(sys.argv) > 1 else "late_leader"
+C = "/opt/kalshi/data/backfill"
+markets = json.load(open(os.path.join(C, "markets.json")))
+btc = {int(k): v for k, v in json.load(open(os.path.join(C, "btc_1m.json"))).items()}
+fee = lambda c: math.ceil(round(0.07 * 100 * (c / 100) * (1 - c / 100) * 100, 6)) / 100
+RULE = {"late_leader": (120, 240, 0.10, 60, 88), "late_far": (120, 240, 0.15, 60, 88),
+        "late_stop50": (120, 240, 0.10, 60, 88), "late_stop20": (120, 240, 0.10, 60, 88)}[S]
+lo, hi, dmin, pmin, pmax = RULE
+P = [t for t in json.load(open("/opt/kalshi/data/paper_trades.json")) if t["strategy"] == S and t.get("result")]
+if not P:
+    sys.exit("No settled live paper trades for " + S)
+first = min(t["time"] for t in P)
+
+def backtest(tk):
+    m = markets.get(tk); f = os.path.join(C, "candles", tk + ".json")
+    if not m or not os.path.exists(f):
+        return None, "not in backtest data"
+    q, yb, ya = [], None, None
+    for t, b, a in sorted(json.load(open(f))):
+        yb = b if b is not None else yb; ya = a if a is not None else ya
+        q.append((t, yb, ya))
+    for t, b, a in q:
+        p = btc.get(t - 60); secs = m["close"] - t
+        if p is None or a is None or b is None or not lo <= secs <= hi:
+            continue
+        d = (p - m["target"]) / m["target"] * 100
+        if abs(d) < dmin:
+            continue
+        side = "yes" if d > 0 else "no"
+        px = round(a if side == "yes" else 100 - b)
+        if not pmin <= px <= pmax:
+            continue
+        win = m["result"] == side
+        return {"side": side, "px": px, "win": win, "pc": (100 if win else 0) - px - fee(px), "secs": secs}, None
+    return None, "backtest would NOT trade"
+
+live_ticks = {t["ticker"] for t in P}
+rows, why = [], {}
+for t in sorted(P, key=lambda t: t["time"]):
+    b, reason = backtest(t["ticker"])
+    lpc = t["pnl"] / t["contracts"] * 100
+    rows.append((t, b, lpc))
+    if reason: why[reason] = why.get(reason, 0) + 1
+# windows the backtest traded but live did not
+bt_only = []
+for tk, m in markets.items():
+    if m["close"] < first or tk in live_ticks:
+        continue
+    b, _ = backtest(tk)
+    if b: bt_only.append(b)
+
+both = [(t, b, l) for t, b, l in rows if b]
+avg = lambda v: sum(v) / len(v) if v else float("nan")
+print(f"{S}: live paper since {dt.datetime.fromtimestamp(first, CT):%b %d %H:%M} vs backtest on the same windows\n")
+print(f"live paper trades:               {len(P):4}   avg {avg([l for _, _, l in rows]):+.1f}c per contract")
+print(f"  ...backtest also traded these: {len(both):4}   live {avg([l for _, _, l in both]):+.1f}c  vs  backtest {avg([b['pc'] for _, b, _ in both]):+.1f}c on the SAME windows")
+for k, v in why.items():
+    print(f"  ...{k}: {v}")
+print(f"backtest-only trades (live skipped): {len(bt_only):4}   backtest {avg([b['pc'] for b in bt_only]):+.1f}c")
+same_side = sum(t["side"] == b["side"] for t, b, _ in both)
+print(f"\nsame side picked: {same_side}/{len(both)}   same result: {sum((t['result'] == 'win') == b['win'] for t, b, _ in both)}/{len(both)}")
+print(f"entry price: live avg {avg([t['price'] for t, b, _ in both]):.1f}c vs backtest avg {avg([b['px'] for _, b, _ in both]):.1f}c")
+print("\nbiggest disagreements:")
+dif = sorted(both, key=lambda r: -abs(r[2] - r[1]["pc"]))[:10]
+for t, b, l in dif:
+    print(f"  {dt.datetime.fromtimestamp(t['time'], CT):%m-%d %H:%M}  live {t['side']:3} @{t['price']:.0f}c {t['result']:4} {l:+6.1f}c | backtest {b['side']:3} @{b['px']}c {'win' if b['win'] else 'loss':4} {b['pc']:+6.1f}c")
+print("""
+How to read it:
+- If live and backtest agree on the same windows, the backtest is fine and the difference is just which days were tested.
+- If the backtest buys at worse prices / later / picks different sides on the SAME windows, the backtest is too pessimistic
+  (its 1-minute data and 1-minute-old BTC price are the usual reason) and the year-long losses may be overstated.
+- If live wins where the backtest loses on the same window, check the live bot's prices: paper may be too optimistic.""")
