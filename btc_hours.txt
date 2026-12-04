@@ -1,0 +1,122 @@
+# BTC time-of-day test: only trade the hours that have been profitable, skip the hours that haven't.
+# Same replay as btc_deep (every 2026 window in the backfill, real Kalshi fee, buy at the ask, one trade per window).
+# No cheating: for every trade, the "good hours" are learned ONLY from trades that settled BEFORE it.
+# Usage: python3 btc_hours.py
+import json, math, os, datetime as dt
+from zoneinfo import ZoneInfo
+CT = ZoneInfo("America/Chicago")
+HERE = "/opt/kalshi" if os.path.exists("/opt/kalshi/data") else "."
+C = os.path.join(HERE, "data", "backfill")
+markets = json.load(open(os.path.join(C, "markets.json")))
+btc = {int(k): v for k, v in json.load(open(os.path.join(C, "btc_1m.json"))).items()}
+fee = lambda c: math.ceil(round(0.07 * 100 * (c / 100) * (1 - c / 100) * 100, 6)) / 100
+V = {  # name: (min secs left, max secs left, min distance %, min price, max price, stop)
+    "late_leader":  (120, 240, 0.10, 60, 88, None),
+    "late_stop50":  (120, 240, 0.10, 60, 88, ("abs", 50)),
+    "late_far":     (120, 240, 0.15, 60, 88, None),
+    "momentum_55":  (720, 840, 0.03, 55, 70, None),
+}
+res = {k: [] for k in V}
+print("Replaying every window...", flush=True)
+for tk, m in markets.items():
+    f = os.path.join(C, "candles", tk + ".json")
+    if not os.path.exists(f):
+        continue
+    q, yb, ya = [], None, None
+    for t, b, a in sorted(json.load(open(f))):
+        yb = b if b is not None else yb; ya = a if a is not None else ya
+        q.append((t, yb, ya))
+    for k, (lo, hi, dmin, pmin, pmax, stop) in V.items():
+        for i, (t, b, a) in enumerate(q):
+            p = btc.get(t - 60); secs = m["close"] - t
+            if p is None or a is None or b is None or not lo <= secs <= hi:
+                continue
+            d = (p - m["target"]) / m["target"] * 100
+            if abs(d) < dmin:
+                continue
+            side = "yes" if d > 0 else "no"
+            px = round(a if side == "yes" else 100 - b)
+            if not pmin <= px <= pmax:
+                continue
+            win = m["result"] == side
+            out = (100 if win else 0) - px - fee(px)
+            if stop:
+                lvl = stop[1] if stop[0] == "abs" else px - stop[1]
+                for t2, b2, a2 in q[i + 1:]:
+                    if m["close"] - t2 < 15:
+                        break
+                    bid = b2 if side == "yes" else (100 - a2 if a2 is not None else None)
+                    if bid is not None and bid <= lvl:
+                        bid = max(1, round(bid)); out = bid - px - fee(px) - fee(bid); break
+            h = dt.datetime.fromtimestamp(m["close"], CT)
+            res[k].append({"close": m["close"], "pc": out, "win": win, "hour": h.hour, "wkend": h.weekday() >= 5})
+            break
+
+avg = lambda L: sum(x["pc"] for x in L) / len(L) if L else float("nan")
+allc = sorted(m["close"] for m in markets.values())
+T0, T1 = allc[0], allc[-1]
+a1, a2 = T0 + (T1 - T0) / 3, T0 + 2 * (T1 - T0) / 3
+mon = lambda x: dt.datetime.fromtimestamp(x["close"], CT).strftime("%y-%m")
+
+def bucket(x, size):
+    return ("wkend " if x["wkend"] else "") + str(x["hour"] // size) if size < 24 else ("wkend" if x["wkend"] else "wkday")
+
+def walk(L, size, look_days, need, min_n):
+    """Take a trade only if the same time block, in the past look_days, averaged >= need cents (min_n trades)."""
+    L = sorted(L, key=lambda x: x["close"])
+    keep, B, j = [], {}, 0          # B[bucket] = [values list, start index, running sum]
+    for x in L:
+        while j < len(L) and L[j]["close"] <= x["close"] - 900:     # settled before this trade was entered
+            b = B.setdefault(bucket(L[j], size), [[], 0, 0.0])
+            b[0].append((L[j]["close"], L[j]["pc"])); b[2] += L[j]["pc"]; j += 1
+        b = B.get(bucket(x, size))
+        if not b:
+            continue
+        cut = x["close"] - look_days * 86400
+        while b[1] < len(b[0]) and b[0][b[1]][0] < cut:
+            b[2] -= b[0][b[1]][1]; b[1] += 1
+        n = len(b[0]) - b[1]
+        if n >= min_n and b[2] / n >= need:
+            keep.append(x)
+    return keep
+
+def line(label, L, base):
+    if not L:
+        print(f"  {label:42} no trades"); return
+    t = [avg([x for x in L if x["close"] < a1]), avg([x for x in L if a1 <= x["close"] < a2]), avg([x for x in L if x["close"] >= a2])]
+    ms = sorted({mon(x) for x in L}); up = sum(avg([x for x in L if mon(x) == mm]) > 0 for mm in ms)
+    print(f"  {label:42} {len(L):6} {sum(x['win'] for x in L)/len(L)*100:3.0f}% {avg(L):+7.2f}c " + " ".join((f"{v:+6.1f}" if v == v else "     -") for v in t)
+          + f"   {up:2}/{len(ms)}  {sum(x['pc'] for x in L):+8.0f}c" + ("" if base is None else f"  ({avg(L) - base:+.2f}c vs all)"))
+
+print(f"\n{len(markets)} windows · {dt.datetime.fromtimestamp(T0, CT):%b %d %Y} to {dt.datetime.fromtimestamp(T1, CT):%b %d %Y} · hours are Central time")
+for k, L in res.items():
+    if not L: continue
+    print(f"\n{k} · hour by hour (HINDSIGHT, all 2026 at once: shows the pattern, can't be traded like this)")
+    row = []
+    for h in range(24):
+        H = [x for x in L if x["hour"] == h]
+        row.append(f"{h:02d}:{avg(H):+5.1f}({len(H)})" if H else f"{h:02d}:  -  ")
+    for i in range(0, 24, 4):
+        print("   " + "   ".join(row[i:i + 4]))
+    print(f"\n  {'rule (learned only from the past)':42} {'trades':>6} {'win':>4} {'c/ctr':>8} {'1st3rd':>6} {'2nd3rd':>6} {'3rd3rd':>6}  months+   total")
+    base = avg(L)
+    line("every trade (no time filter)", L, None)
+    for size, nm in ((1, "1-hour blocks"), (2, "2-hour blocks"), (4, "4-hour blocks")):
+        for look in (30, 60, 120):
+            for need in (0.0, 1.0):
+                mn = 20 if k != "momentum_55" else 60
+                line(f"{nm}, last {look}d, block avg ≥ {need:+.0f}c", walk(L, size, look, need, mn), base)
+    line("weekdays vs weekends (last 60d ≥ 0c)", walk(L, 24, 60, 0.0, 20), base)
+    # fixed split: pick good hours from the first half of 2026, trade only those in the second half
+    mid = T0 + (T1 - T0) / 2
+    first = [x for x in L if x["close"] < mid]; second = [x for x in L if x["close"] >= mid]
+    good = {h for h in range(24) if len([x for x in first if x["hour"] == h]) >= 15 and avg([x for x in first if x["hour"] == h]) > 0}
+    print(f"\n  fixed split: hours that made money in the 1st half of 2026 = {sorted(good)}")
+    line("2nd half, every trade", second, None)
+    line("2nd half, only those hours", [x for x in second if x["hour"] in good], avg(second))
+    line("2nd half, only the OTHER hours", [x for x in second if x["hour"] not in good], avg(second))
+print("""
+c/ctr = average profit per contract after fees (= $ per trade at 100 contracts). months+ = months that made money.
+A time filter is real only if: it's + in all three thirds, beats 'every trade' at most nearby settings
+(30/60/120 days, 1/2/4-hour blocks), and in the fixed split the chosen hours beat the other hours.
+The hour-by-hour table is hindsight: some hours will look great by luck alone (late strategies have only ~65 trades per hour).""")
