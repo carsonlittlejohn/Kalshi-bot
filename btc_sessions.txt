@@ -1,0 +1,41 @@
+# BTC paper trades: during stock-market hours vs after hours vs overnight vs weekends (Central time).
+# Usage: python3 btc_sessions.py [contracts]      (default 5 = the $100 live setup)
+import json, sys
+from datetime import datetime
+from zoneinfo import ZoneInfo
+CT = ZoneInfo("America/Chicago")
+C = int(sys.argv[1]) if len(sys.argv) > 1 else 5
+P = [t for t in json.load(open("/opt/kalshi/data/paper_trades.json")) if t.get("result")]
+
+def session(ts):
+    d = datetime.fromtimestamp(ts, CT)
+    if d.weekday() >= 5:
+        return "4 weekend"
+    m = d.hour * 60 + d.minute
+    if 8 * 60 + 30 <= m < 15 * 60:
+        return "1 market hours (8:30a-3p)"
+    if 15 * 60 <= m < 23 * 60:
+        return "2 evening (3p-11p)"
+    return "3 overnight (11p-8:30a)"
+
+S = sorted({session(t["time"]) for t in P})
+strats = sorted({t["strategy"] for t in P})
+first, last = min(t["time"] for t in P), max(t["time"] for t in P)
+print(f"Paper trades {datetime.fromtimestamp(first, CT):%b %d} to {datetime.fromtimestamp(last, CT):%b %d} · $ shown at {C} contracts per trade\n")
+for st in strats + ["ALL late (4 strategies)"]:
+    L = [t for t in P if (t["strategy"] == st) or (st.startswith("ALL") and t["strategy"] in ("late_leader", "late_stop50", "late_stop20", "late_far"))]
+    if not L:
+        continue
+    print(st)
+    print(f"  {'session':28} {'trades':>6} {'win%':>5} {'c/contract':>10} {'$':>8}")
+    for s in S:
+        X = [t for t in L if session(t["time"]) == s]
+        if not X:
+            continue
+        ctr = sum(t["contracts"] for t in X); pnl = sum(t["pnl"] for t in X)
+        w = sum(t["result"] == "win" or (t["result"] == "took" and t["pnl"] > 0) for t in X)
+        print(f"  {s[2:]:28} {len(X):6} {w/len(X)*100:4.0f}% {pnl/ctr*100:+9.1f}c {pnl/ctr*C*len(X):+8.2f}")
+    print()
+print("c/contract = average profit per contract after fees. Only a few days of data: a session needs ~100+ trades")
+print("before its number means much. The year-long hour test found no reliable best/worst hours, so treat gaps here")
+print("as something to keep watching, not a reason to switch hours off yet.")
