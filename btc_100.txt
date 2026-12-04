@@ -1,0 +1,45 @@
+# What would $100 have done? Replays the BTC paper bot's REAL trades from day one, resized to a small account.
+# Usage: python3 btc_100.py [contracts] [daily_stop] [strategies...]
+#   default: 5 contracts, stop for the day at -$10, strategies late_stop50 + momentum_55
+import json, math, sys
+from datetime import datetime
+from zoneinfo import ZoneInfo
+CT = ZoneInfo("America/Chicago")
+C = int(sys.argv[1]) if len(sys.argv) > 1 else 5
+STOP = float(sys.argv[2]) if len(sys.argv) > 2 else 10.0
+WANT = sys.argv[3:] or ["late_stop50", "momentum_55"]
+P = [t for t in json.load(open("/opt/kalshi/data/paper_trades.json")) if t.get("result") and t["strategy"] in WANT]
+P.sort(key=lambda t: t["time"])
+if not P:
+    sys.exit("No settled trades for those strategies yet.")
+
+def resized(t):
+    """Same trade at C contracts: same per-contract result, entry fee recalculated for the smaller size."""
+    p = t["price"] / 100
+    gross_per = (t["pnl"] + (t.get("fee") or 0)) / t["contracts"]
+    fee = math.ceil(0.07 * C * p * (1 - p) * 100) / 100
+    return gross_per * C - fee
+
+def run(trades, label):
+    bal, peak, worst, low = 100.0, 100.0, 0.0, 100.0
+    days, stopped, n, w = {}, 0, 0, 0
+    for t in trades:
+        d = datetime.fromtimestamp(t["time"], CT).strftime("%Y-%m-%d")
+        if days.get(d, 0.0) <= -STOP:
+            stopped += 1; continue
+        x = resized(t)
+        days[d] = days.get(d, 0.0) + x
+        bal += x; n += 1; w += x > 0
+        peak = max(peak, bal); worst = max(worst, peak - bal); low = min(low, bal)
+    print(f"\n{label}: {C} contracts per trade, stop for the day at -${STOP:.0f}, started with $100")
+    print(f"  {datetime.fromtimestamp(trades[0]['time'], CT):%b %d} to {datetime.fromtimestamp(trades[-1]['time'], CT):%b %d} · "
+          f"{len(days)} days · {n} trades ({w} wins) · {stopped} skipped by the daily stop")
+    print(f"  now: ${bal:.2f}  ({bal - 100:+.2f})   lowest point: ${low:.2f}   biggest drop from a high: -${worst:.2f}")
+    print("  day by day:")
+    for d, v in days.items():
+        print(f"    {d}  {v:+7.2f}")
+
+run(P, " + ".join(WANT))
+for s in WANT:
+    run([t for t in P if t["strategy"] == s], s + " alone")
+print("\nThese are the paper bot's live trades (real prices it saw), resized. Real orders can fill a bit worse.")
