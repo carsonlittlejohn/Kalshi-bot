@@ -188,7 +188,7 @@ def open_market():
 
 # ============================ live trading (Kalshi signed API) ============================
 _key = None
-def signed(method, path, body=None):
+def _signed_once(method, path, body=None):
     """Kalshi API auth: RSA-PSS SHA256 signature of timestamp + METHOD + path."""
     global _key
     from cryptography.hazmat.primitives import hashes, serialization
@@ -220,6 +220,17 @@ from zoneinfo import ZoneInfo as _ZI
 _CT = _ZI("America/Chicago")
 ct_day = lambda t: datetime.fromtimestamp(t, _CT).strftime("%Y-%m-%d")
 
+def signed(method, path, body=None):
+    """Signed call with automatic retry when Kalshi says 'too many requests' (429)."""
+    for i in range(5):
+        try:
+            return _signed_once(method, path, body)
+        except RuntimeError as e:
+            if "Kalshi 429" in str(e) and i < 4:
+                time.sleep(0.4 * 2 ** i)          # 0.4, 0.8, 1.6, 3.2 s
+                continue
+            raise
+
 def live_strat_down(name):
     """$ this strategy has lost today (Central time): settled/cut results + open trades counted as fully lost."""
     today = ct_day(time.time())
@@ -229,8 +240,13 @@ def live_strat_down(name):
             out += t["pnl"] if t.get("pnl") is not None else -(t["cost"] + t["fee"])
     return -out
 
-def live_balance():
-    return signed("GET", "/portfolio/balance").get("balance", 0) / 100
+_BAL = {"t": 0, "v": None}
+def live_balance(max_age=0):
+    if max_age and _BAL["v"] is not None and time.time() - _BAL["t"] < max_age:
+        return _BAL["v"]
+    _BAL["v"] = signed("GET", "/portfolio/balance").get("balance", 0) / 100
+    _BAL["t"] = time.time()
+    return _BAL["v"]
 
 def live_can_trade():
     today = datetime.now(timezone.utc).date().isoformat()
@@ -241,7 +257,7 @@ def live_can_trade():
     if live_day["trades"] >= LIVE_MAX_TRADES_PER_DAY:
         state["live_status"] = "daily trade cap reached"
         return False
-    lost = live_day["start_balance"] - live_balance()
+    lost = live_day["start_balance"] - live_balance(max_age=20)
     if lost >= LIVE_MAX_DAILY_LOSS:
         live_day["stopped"] = True
         state["live_status"] = f"STOPPED: down ${lost:.2f} today"
@@ -274,6 +290,39 @@ def live_order(ticker, side, price, name=None):
     live_day["trades"] += 1
     state["live_status"] = f"on · {live_day['trades']} orders today"
     return resp
+
+def live_group_order(tk, side, px, names, t0):
+    """Buy for several strategies at once; split what fills between them, LIVE_CONTRACTS each in order."""
+    if not live_hours_ok():
+        state["live_status"] = f"outside trading hours ({LIVE_HOURS} Central) · paper keeps running"
+        return
+    if not live_can_trade():
+        return
+    ok = [n for n in names if live_strat_down(n) < stop_for(n)]
+    for n in names:
+        if n not in ok:
+            state["live_status"] = f"{n} done for today (down ${live_strat_down(n):.2f})"
+    if not ok:
+        return
+    each = int(LIVE_CONTRACTS); count = each * len(ok)
+    lim = min(99, int(round(px)) + int(LIVE_SLIP))
+    body = {"ticker": tk, "action": "buy", "side": side, "count": count, "type": "limit",
+            "client_order_id": str(uuid.uuid4()), "time_in_force": "immediate_or_cancel",
+            ("yes_price" if side == "yes" else "no_price"): lim}
+    o = signed("POST", "/portfolio/orders", body).get("order", {})
+    live_day["trades"] += 1
+    got = o.get("fill_count", count - o.get("remaining_count", count))
+    fp = fill_price(o, px)
+    state["live_status"] = f"on · last order {got}/{count} filled @ {fp}¢"
+    left = got
+    for n in ok:
+        k = min(each, left); left -= k
+        fills.append({"strategy": n, "time": t0, "sig": px, "asked": each, "filled": k, "paid": fp if k else None})
+        if k:
+            live_trades.append({"strategy": n, "ticker": tk, "time": t0, "side": side, "price": fp, "sig_price": px,
+                                "contracts": k, "cost": round(k * fp / 100, 2), "fee": fee_dollars(k, fp),
+                                "result": None, "pnl": None, "order_id": o.get("order_id")})
+    _BAL["t"] = 0                              # refresh balance next time
 
 def live_sell(tr, bid):
     """Stop-loss for a real position: sell what we hold at the current bid (immediate-or-cancel)."""
@@ -452,6 +501,7 @@ def recorder():
                            "yes_ask": mk["yes_ask"], "no_ask": mk["no_ask"],
                            "prev": done_ws[-1]["result"] if done_ws and close - done_ws[-1]["close"] <= 1800 else None}
                     taken = {(p["strategy"], p["ticker"]) for p in paper}
+                    want = {}
                     for name, fn in STRATEGIES.items():
                         if (name, tk) in taken:
                             continue
@@ -464,22 +514,13 @@ def recorder():
                                       "fee": fee_dollars(PAPER_CONTRACTS, px), "btc": round(price, 2),
                                       "dist": round(ctx["dist"], 4), "result": None, "pnl": None})
                         if LIVE and name in LIVE_STRATEGIES:
-                            try:
-                                resp = live_order(tk, side, px, name)
-                                if resp is not None:
-                                    o = resp.get("order", {})
-                                    filled = o.get("fill_count", int(LIVE_CONTRACTS) - o.get("remaining_count", int(LIVE_CONTRACTS)))
-                                    fp = fill_price(o, px)
-                                    fills.append({"strategy": name, "time": t0, "sig": px, "asked": int(LIVE_CONTRACTS),
-                                                  "filled": filled, "paid": fp if filled else None})
-                                    if filled:
-                                        live_trades.append({"strategy": name, "ticker": tk, "time": t0, "side": side,
-                                                            "price": fp, "sig_price": px, "contracts": filled,
-                                                            "cost": round(filled * fp / 100, 2),
-                                                            "fee": fee_dollars(filled, fp), "result": None, "pnl": None,
-                                                            "order_id": o.get("order_id")})
-                            except Exception as e:
-                                state["live_status"] = f"LIVE ERROR: {e}"
+                            want.setdefault((side, px), []).append(name)
+                    # real money: ONE order per side/price for all strategies that want this window (fewer API calls)
+                    for (side, px), names in want.items():
+                        try:
+                            live_group_order(tk, side, px, names, t0)
+                        except Exception as e:
+                            state["live_status"] = f"LIVE ERROR: {e}"
                     save_all()
         if time.time() - last_settle > 30:
             merge_settled()
