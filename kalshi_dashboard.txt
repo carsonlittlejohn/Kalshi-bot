@@ -306,13 +306,8 @@ def live_group_order(tk, side, px, names, t0):
         return
     each = int(LIVE_CONTRACTS); count = each * len(ok)
     lim = min(99, int(round(px)) + int(LIVE_SLIP))
-    body = {"ticker": tk, "action": "buy", "side": side, "count": count, "type": "limit",
-            "client_order_id": str(uuid.uuid4()), "time_in_force": "immediate_or_cancel",
-            ("yes_price" if side == "yes" else "no_price"): lim}
-    o = signed("POST", "/portfolio/orders", body).get("order", {})
+    got, fp, fee_all, oid = v2_order(tk, side, "buy", lim, count)
     live_day["trades"] += 1
-    got = o.get("fill_count", count - o.get("remaining_count", count))
-    fp = fill_price(o, px)
     state["live_status"] = f"on · last order {got}/{count} filled @ {fp}¢"
     left = got
     for n in ok:
@@ -320,17 +315,50 @@ def live_group_order(tk, side, px, names, t0):
         fills.append({"strategy": n, "time": t0, "sig": px, "asked": each, "filled": k, "paid": fp if k else None})
         if k:
             live_trades.append({"strategy": n, "ticker": tk, "time": t0, "side": side, "price": fp, "sig_price": px,
-                                "contracts": k, "cost": round(k * fp / 100, 2), "fee": fee_dollars(k, fp),
-                                "result": None, "pnl": None, "order_id": o.get("order_id")})
+                                "contracts": k, "cost": round(k * fp / 100, 2),
+                                "fee": round(fee_all * k / got, 2) if got else fee_dollars(k, fp),
+                                "result": None, "pnl": None, "order_id": oid})
     _BAL["t"] = 0                              # refresh balance next time
 
+def v2_order(tk, our_side, action, cents, count, reduce=False):
+    """Kalshi V2 order (POST /portfolio/events/orders). V2 only speaks YES: 'bid' = buy YES, 'ask' = sell YES.
+    Buying NO at p = selling YES at 1-p; selling NO at p = buying YES at 1-p.
+    Immediate-or-cancel: fills what it can at the limit or better right now, cancels the rest.
+    Returns (contracts filled, average price paid/received for OUR side in cents, fees $, order id)."""
+    yes = our_side == "yes"
+    if action == "buy":
+        vside, ypx = ("bid", cents) if yes else ("ask", 100 - cents)
+    else:
+        vside, ypx = ("ask", cents) if yes else ("bid", 100 - cents)
+    ypx = min(99, max(1, int(round(ypx))))
+    body = {"ticker": tk, "side": vside, "count": f"{int(count):d}.00", "price": f"{ypx / 100:.4f}",
+            "time_in_force": "immediate_or_cancel", "self_trade_prevention_type": "taker_at_cross",
+            "client_order_id": str(uuid.uuid4())}
+    if reduce:
+        body["reduce_only"] = True
+    r = signed("POST", "/portfolio/events/orders", body)
+    r = r.get("order", r)
+    filled = int(round(float(r.get("fill_count") or 0)))
+    paid = float(cents)
+    try:
+        v = float(r["average_fill_price"]) * 100           # reported in YES terms (or our side's); work out which
+        if yes:
+            paid = v
+        else:
+            as_no, as_yes = v, 100 - v
+            paid = as_yes if abs(as_yes - cents) <= abs(as_no - cents) else as_no
+    except (KeyError, TypeError, ValueError):
+        pass
+    try:
+        fee = round(float(r["average_fee_paid"]) * filled, 2)
+    except (KeyError, TypeError, ValueError):
+        fee = fee_dollars(filled, paid) if filled else 0.0
+    return filled, round(paid, 2), fee, r.get("order_id")
+
 def live_sell(tr, bid):
-    """Stop-loss for a real position: sell what we hold at the current bid (immediate-or-cancel)."""
-    body = {"ticker": tr["ticker"], "action": "sell", "side": tr["side"], "count": int(tr["contracts"]), "type": "limit",
-            "client_order_id": str(uuid.uuid4()), "time_in_force": "immediate_or_cancel",
-            ("yes_price" if tr["side"] == "yes" else "no_price"): max(1, int(bid))}
-    o = signed("POST", "/portfolio/orders", body).get("order", {})
-    return o.get("fill_count", int(tr["contracts"]) - o.get("remaining_count", int(tr["contracts"])))
+    """Stop-loss / take-profit for a real position: sell what we hold at the current bid (V2, reduce-only)."""
+    filled, px, fee, _ = v2_order(tr["ticker"], tr["side"], "sell", max(1, int(bid)), int(tr["contracts"]), reduce=True)
+    return filled
 
 def fill_price(o, fallback):
     """Average price actually paid, in cents, from Kalshi's order record."""
