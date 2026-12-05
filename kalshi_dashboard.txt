@@ -317,6 +317,36 @@ def live_group_order(tk, side, px, names, t0):
         fills.append({"strategy": n, "time": t0, "sig": px, "asked": int(LIVE_CONTRACTS), "filled": 0, "paid": None, "tk": tk})
     live_try_fill((tk, side, px), None)
 
+def live_book(tk):
+    """Fresh order book straight from Kalshi (the public market list can lag a few seconds).
+    Kalshi only lists BIDS: best YES ask = 100 - best NO bid, best NO ask = 100 - best YES bid.
+    Returns (yes_ask, no_ask, depth at those prices, raw)."""
+    raw = signed("GET", f"/markets/{tk}/orderbook?depth=5")
+    ob = raw.get("orderbook_fp") or raw.get("orderbook") or {}
+    def lvls(name):
+        for k, mult in ((name + "_dollars", 100.0), (name, 1.0)):
+            out = []
+            for row in ob.get(k) or []:
+                try:
+                    out.append((float(row[0]) * mult, float(row[1])))
+                except (TypeError, ValueError, IndexError):
+                    pass
+            if out:
+                return out
+        return []
+    yb, nb = lvls("yes"), lvls("no")
+    by = max(yb, default=None); bn = max(nb, default=None)
+    yes_ask = round(100 - bn[0], 1) if bn else None
+    no_ask = round(100 - by[0], 1) if by else None
+    return yes_ask, no_ask, {"yes_ask_qty": bn[1] if bn else 0, "no_ask_qty": by[1] if by else 0}, raw
+
+def live_log(d):
+    try:
+        with open(os.path.join(HERE, "data", "live_orders.log"), "a") as f:
+            f.write(json.dumps(d) + "\n")
+    except Exception:
+        pass
+
 def live_try_fill(key, ask):
     """Send one IOC buy for everything still needed on this ticker/side. Limit = signal + LIVE_SLIP_MAX (capped)."""
     pend = live_pending.get(key)
@@ -327,6 +357,17 @@ def live_try_fill(key, ask):
     if count <= 0:
         live_pending.pop(key, None); return
     cap = min(int(LIVE_MAX_PRICE), int(round(pend["sig"])) + int(LIVE_SLIP_MAX))
+    try:                                           # use the real-time book, not the lagging market list
+        ya, na, qty, rawbook = live_book(tk)
+        bask = ya if side == "yes" else na
+        live_log({"t": time.time(), "book": tk, "side": side, "sig": pend["sig"], "list_ask": ask, "book_ask": bask,
+                  "qty": qty["yes_ask_qty" if side == "yes" else "no_ask_qty"]})
+        if bask is None:
+            state["live_status"] = f"waiting · nobody selling {side.upper()} right now"
+            return
+        ask = bask
+    except Exception as e:
+        live_log({"t": time.time(), "book_error": str(e)})
     if ask is not None and ask > cap:
         state["live_status"] = f"waiting · ask {ask}¢ above our max {cap}¢ (try {pend['tries']}/{int(LIVE_RETRIES)})"
         return
