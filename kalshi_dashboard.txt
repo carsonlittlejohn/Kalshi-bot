@@ -32,6 +32,8 @@ HOST            = env("HOST", "127.0.0.1")   # "0.0.0.0" = reachable from other 
 PORT            = env("PORT", 8787)
 DASH_PASSWORD   = env("DASH_PASSWORD", "")   # set this whenever HOST is not 127.0.0.1
 POLL_SECONDS    = env("POLL_SECONDS", 5)
+FAST_BOOK       = env("FAST_BOOK", True)      # last minutes of each window: poll every 1s from the real-time order book
+FAST_FROM, FAST_TO = 15, 250                   # seconds-left range for fast mode (covers the late zone 120-240s)
 PAPER_CONTRACTS = env("PAPER_CONTRACTS", 10)  # contracts per paper trade
 
 LIVE            = env("LIVE", False)          # real money. Leave False until paper results justify it.
@@ -337,7 +339,8 @@ def live_book(tk):
             out = []
             for row in ob.get(k) or []:
                 try:
-                    out.append((float(row[0]) * mult, float(row[1])))
+                    if float(row[1]) >= 1:           # ignore "dust" levels with under 1 contract
+                        out.append((float(row[0]) * mult, float(row[1])))
                 except (TypeError, ValueError, IndexError):
                     pass
             if out:
@@ -591,6 +594,21 @@ def recorder():
                     w["yes_open"] = mk["yes_ask"]
                 w["target"] = w.get("target") or mk["target"]
                 secs_left = (close - t0) if close else None
+                # Last ~4 minutes: read prices straight from Kalshi's real-time order book (the public list lags
+                # several seconds), so paper and live both act on prices that are really there.
+                fast = bool(FAST_BOOK and KALSHI_KEY_ID and secs_left and FAST_FROM <= secs_left <= FAST_TO)
+                mk["src"] = "list"
+                if fast:
+                    try:
+                        ya, na, _, _ = live_book(tk)
+                        if ya is not None or na is not None:
+                            mk["yes_ask"], mk["no_ask"] = ya, na
+                            mk["yes_bid"] = round(100 - na, 1) if na is not None else None
+                            mk["no_bid"] = round(100 - ya, 1) if ya is not None else None
+                            mk["src"] = "book"
+                    except Exception as e:
+                        state["error"] = f"order book: {e}"
+                state["fast"] = fast
                 if price:
                     state["ticks"].append([t0, price, mk["yes_ask"]])
                     state["ticks"] = state["ticks"][-400:]
@@ -685,7 +703,8 @@ def recorder():
         if time.time() - last_settle > 30:
             merge_settled()
             last_settle = time.time()
-        time.sleep(max(0.5, POLL_SECONDS - (time.time() - t0)))
+        gap = 1.0 if state.get("fast") else POLL_SECONDS
+        time.sleep(max(0.2, gap - (time.time() - t0)))
 
 
 def ledger_stats(trades):
