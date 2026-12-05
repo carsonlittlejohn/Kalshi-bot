@@ -1,0 +1,69 @@
+# BTC price-band test: are late trades bought at 89-97c worth it?
+# Same replay as btc_deep / btc_hours (every window in the backfill, buy at the real ask, real Kalshi fee).
+# For each price band, the bot buys the FIRST moment in the late zone (2-4 min left, BTC 0.10%+ from target,
+# leading side) when the leader's price is inside that band. One trade per window per band. Held to settlement.
+# Usage: python3 btc_price.py
+import json, math, os, datetime as dt
+from zoneinfo import ZoneInfo
+CT = ZoneInfo("America/Chicago")
+HERE = "/opt/kalshi" if os.path.exists("/opt/kalshi/data") else "."
+C = os.path.join(HERE, "data", "backfill")
+markets = json.load(open(os.path.join(C, "markets.json")))
+btc = {int(k): v for k, v in json.load(open(os.path.join(C, "btc_1m.json"))).items()}
+fee = lambda c: math.ceil(round(0.07 * 100 * (c / 100) * (1 - c / 100) * 100, 6)) / 100
+
+BANDS = [(60, 75), (76, 85), (86, 88), (89, 90), (91, 92), (93, 95), (96, 97)]
+DISTS = {"late (0.10%+)": 0.10, "late_far (0.15%+)": 0.15}
+res = {(d, b): [] for d in DISTS for b in BANDS}
+
+print("Replaying every window...", flush=True)
+for tk, m in markets.items():
+    f = os.path.join(C, "candles", tk + ".json")
+    if not os.path.exists(f):
+        continue
+    q, yb, ya = [], None, None
+    for t, b, a in sorted(json.load(open(f))):
+        yb = b if b is not None else yb; ya = a if a is not None else ya
+        q.append((t, yb, ya))
+    for dname, dmin in DISTS.items():
+        for band in BANDS:
+            for t, b, a in q:
+                p = btc.get(t - 60); secs = m["close"] - t
+                if p is None or a is None or b is None or not 120 <= secs <= 240:
+                    continue
+                d = (p - m["target"]) / m["target"] * 100
+                if abs(d) < dmin:
+                    continue
+                side = "yes" if d > 0 else "no"
+                px = round(a if side == "yes" else 100 - b)
+                if not band[0] <= px <= band[1]:
+                    continue
+                win = m["result"] == side
+                res[(dname, band)].append({"close": m["close"], "px": px, "win": win,
+                                           "pc": (100 if win else 0) - px - fee(px)})
+                break
+
+allc = sorted(m["close"] for m in markets.values())
+mid = allc[len(allc) // 2]
+def line(L):
+    if not L:
+        return "      -"
+    n = len(L); w = sum(x["win"] for x in L) / n * 100
+    avgpx = sum(x["px"] for x in L) / n
+    be = (avgpx + fee(round(avgpx))) / 100 * 100          # win % needed to break even
+    pc = sum(x["pc"] for x in L) / n
+    return f"{n:6d}  {w:5.1f}%  need {be:5.1f}%  {pc:+6.2f}c"
+
+for dname in DISTS:
+    print(f"\n=== {dname} ===")
+    print(f"{'band':>8}  {'trades':>6}  {'win%':>6}  {'breakeven':>11}  {'c/contract':>9}   |  first half   |  second half")
+    for band in BANDS:
+        L = res[(dname, band)]
+        h1 = [x for x in L if x["close"] < mid]; h2 = [x for x in L if x["close"] >= mid]
+        p1 = sum(x["pc"] for x in h1) / len(h1) if h1 else float("nan")
+        p2 = sum(x["pc"] for x in h2) / len(h2) if h2 else float("nan")
+        print(f"{band[0]:>3}-{band[1]:<3}c  {line(L)}   |  {p1:+6.2f}c ({len(h1)})  |  {p2:+6.2f}c ({len(h2)})")
+
+print("\nHow to read: c/contract is profit per contract after fees, held to the end.")
+print("A band is worth adding only if c/contract is positive AND both halves are positive.")
+print("On your 20 contracts, +1c/contract = +$0.20 per trade.")
