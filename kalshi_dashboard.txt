@@ -298,9 +298,10 @@ def live_order(ticker, side, price, name=None):
     state["live_status"] = f"on · {live_day['trades']} orders today"
     return resp
 
-LIVE_SLIP_MAX  = env("LIVE_SLIP_MAX", 3)      # most cents above the signal price we'll chase a fill
-LIVE_MAX_PRICE = env("LIVE_MAX_PRICE", 90)    # never pay more than this per contract
-LIVE_RETRIES   = env("LIVE_RETRIES", 8)       # extra tries in the same window if the first order got nothing
+LIVE_SLIP_MAX  = env("LIVE_SLIP_MAX", 5)      # most cents above the signal price we'll chase a fill
+LIVE_MAX_PRICE = env("LIVE_MAX_PRICE", 95)    # never pay more than this per contract
+LIVE_RETRIES   = env("LIVE_RETRIES", 20)      # extra tries in the same window if the first order got nothing
+LIVE_MIRROR    = env("LIVE_MIRROR", True)    # True = copy the paper trades exactly: never skip a signal, chase the fill
 NOW = {"dist": None, "secs_left": None}       # BTC vs target right now (updated every poll)
 live_pending = {}                              # (ticker, side, signal price) -> {"side","sig","t0","need":{strategy: contracts},"tries"}
 
@@ -379,7 +380,7 @@ def live_try_fill(key, ask):
         live_log({"t": time.time(), "book_error": str(e)})
     # If the book looks too expensive we still send the order: it's limit + immediate-or-cancel, so it can
     # never pay more than our max. Worst case it fills nothing and we try again next poll.
-    if ask is not None and ask < pend["sig"]:
+    if not LIVE_MIRROR and ask is not None and ask < pend["sig"]:
         # Cheaper than the signal: only OK if each strategy's own rules still say buy with the LIVE price
         # (still the leading side, BTC still far enough from target, price still in range).
         still = {}
@@ -427,7 +428,7 @@ def live_retry(tk, mk, secs_left):
     """Called every poll: retry unfilled orders for the current window while there's time and the price is OK."""
     for key in list(live_pending):
         ptk, side = key[0], key[1]
-        if ptk != tk or not secs_left or secs_left < 45:
+        if ptk != tk or not secs_left or secs_left < 20:
             live_pending.pop(key, None); continue
         ask = mk.get("yes_ask") if side == "yes" else mk.get("no_ask")
         if ask:
