@@ -294,7 +294,8 @@ def live_order(ticker, side, price, name=None):
 LIVE_SLIP_MAX  = env("LIVE_SLIP_MAX", 3)      # most cents above the signal price we'll chase a fill
 LIVE_MAX_PRICE = env("LIVE_MAX_PRICE", 90)    # never pay more than this per contract
 LIVE_RETRIES   = env("LIVE_RETRIES", 8)       # extra tries in the same window if the first order got nothing
-live_pending = {}                              # ticker -> {"side","sig","t0","need":{strategy: contracts},"tries"}
+LIVE_DIP_MAX   = env("LIVE_DIP_MAX", 3)       # if our side gets this many cents CHEAPER than the signal, the move is turning: stop chasing
+live_pending = {}                              # (ticker, side, signal price) -> {"side","sig","t0","need":{strategy: contracts},"tries"}
 
 def live_group_order(tk, side, px, names, t0):
     """Buy for several strategies at once; split what fills between them, LIVE_CONTRACTS each in order.
@@ -310,23 +311,28 @@ def live_group_order(tk, side, px, names, t0):
             state["live_status"] = f"{n} done for today (down ${live_strat_down(n):.2f})"
     if not ok:
         return
-    pend = live_pending.setdefault((tk, side), {"side": side, "sig": px, "t0": t0, "need": {}, "tries": 0})
+    pend = live_pending.setdefault((tk, side, px), {"side": side, "sig": px, "t0": t0, "need": {}, "tries": 0})
     for n in ok:
         pend["need"][n] = pend["need"].get(n, 0) + int(LIVE_CONTRACTS)
         fills.append({"strategy": n, "time": t0, "sig": px, "asked": int(LIVE_CONTRACTS), "filled": 0, "paid": None, "tk": tk})
-    live_try_fill(tk, side, None)
+    live_try_fill((tk, side, px), None)
 
-def live_try_fill(tk, side, ask):
+def live_try_fill(key, ask):
     """Send one IOC buy for everything still needed on this ticker/side. Limit = signal + LIVE_SLIP_MAX (capped)."""
-    pend = live_pending.get((tk, side))
+    pend = live_pending.get(key)
     if not pend:
         return
+    tk, side = key[0], key[1]
     count = sum(pend["need"].values())
     if count <= 0:
-        live_pending.pop((tk, side), None); return
+        live_pending.pop(key, None); return
     cap = min(int(LIVE_MAX_PRICE), int(round(pend["sig"])) + int(LIVE_SLIP_MAX))
     if ask is not None and ask > cap:
         state["live_status"] = f"waiting · ask {ask}¢ above our max {cap}¢ (try {pend['tries']}/{int(LIVE_RETRIES)})"
+        return
+    if ask is not None and ask < pend["sig"] - int(LIVE_DIP_MAX):
+        live_pending.pop(key, None)
+        state["live_status"] = f"skipped · price fell to {ask}¢ from {pend['sig']}¢ signal (trade turning against us)"
         return
     pend["tries"] += 1
     got, fp, fee_all, oid = v2_order(tk, side, "buy", cap, count)
@@ -348,19 +354,19 @@ def live_try_fill(tk, side, ask):
                             "result": None, "pnl": None, "order_id": oid})
     pend["need"] = {n: c for n, c in pend["need"].items() if c > 0}
     if not pend["need"] or pend["tries"] > int(LIVE_RETRIES):
-        live_pending.pop((tk, side), None)
+        live_pending.pop(key, None)
     _BAL["t"] = 0
 
 def live_retry(tk, mk, secs_left):
     """Called every poll: retry unfilled orders for the current window while there's time and the price is OK."""
     for key in list(live_pending):
-        ptk, side = key
+        ptk, side = key[0], key[1]
         if ptk != tk or not secs_left or secs_left < 45:
             live_pending.pop(key, None); continue
         ask = mk.get("yes_ask") if side == "yes" else mk.get("no_ask")
         if ask:
             try:
-                live_try_fill(tk, side, ask)
+                live_try_fill(key, ask)
             except Exception as e:
                 state["live_status"] = f"LIVE RETRY ERROR: {e}"
 
