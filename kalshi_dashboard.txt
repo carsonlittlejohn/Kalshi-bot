@@ -39,10 +39,13 @@ PAPER_CONTRACTS = env("PAPER_CONTRACTS", 10)  # contracts per paper trade
 LIVE            = env("LIVE", False)          # real money. Leave False until paper results justify it.
 LIVE_STRATEGY   = env("LIVE_STRATEGY", "late_leader")                # old single-strategy setting (still works)
 LIVE_STRATEGIES = [x.strip() for x in env("LIVE_STRATEGIES", "late_leader,late_stop50,late_stop20,late_far").split(",") if x.strip()]
-LIVE_CONTRACTS  = env("LIVE_CONTRACTS", 5)    # contracts per live trade, per strategy
+LIVE_CONTRACTS  = env("LIVE_CONTRACTS", 5)    # contracts per live trade, per strategy (only used when LIVE_RISK_PCT is 0)
+LIVE_RISK_PCT   = env("LIVE_RISK_PCT", 4.5)   # % of the day's starting balance per strategy per trade (compounds daily). 0 = fixed LIVE_CONTRACTS
+LIVE_MAX_CONTRACTS = env("LIVE_MAX_CONTRACTS", 50)   # safety cap per strategy per trade
+LIVE_BASE_BALANCE  = env("LIVE_BASE_BALANCE", 100.0) # the $ stops below are set for this balance and scale with it
 LIVE_STOP_EACH  = env("LIVE_STOP_EACH", 5.0)  # $: a strategy stops for the day once IT is down this much (Central-time day)
 LIVE_STOP_OVERRIDES = {k.strip(): float(v) for k, v in (x.split(":") for x in env("LIVE_STOP_OVERRIDES", "late_stop50:10").split(",") if ":" in x)}
-stop_for = lambda name: LIVE_STOP_OVERRIDES.get(name, LIVE_STOP_EACH)   # late_stop50 gets $10, the rest $5
+stop_for = lambda name: round(LIVE_STOP_OVERRIDES.get(name, LIVE_STOP_EACH) * live_scale(), 2)   # late_stop50 gets $10, the rest $5 (at $100; scales with balance)
 LIVE_HOURS      = env("LIVE_HOURS", "08:30-23:00")   # real-money trading window, Central time ("" = 24/7). Paper always runs 24/7.
 LIVE_SLIP       = env("LIVE_SLIP", 1)         # cents above the signal price the bot will pay (limit order, never more)
 LIVE_MAX_TRADES_PER_DAY = env("LIVE_MAX_TRADES_PER_DAY", 200)
@@ -257,6 +260,21 @@ def live_balance(max_age=0):
     _BAL["t"] = time.time()
     return _BAL["v"]
 
+def live_scale():
+    """How big the account is vs LIVE_BASE_BALANCE, using the day's starting balance (1.0 when sizing is fixed)."""
+    b = live_day.get("start_balance")
+    if not LIVE_RISK_PCT or not b or LIVE_BASE_BALANCE <= 0:
+        return 1.0
+    return b / LIVE_BASE_BALANCE
+
+def live_size(price):
+    """Contracts per strategy for this trade: LIVE_RISK_PCT of the day's starting balance at this price."""
+    b = live_day.get("start_balance")
+    if not LIVE_RISK_PCT or not b:
+        return int(LIVE_CONTRACTS)
+    n = int(b * LIVE_RISK_PCT / 100 / (max(1.0, float(price)) / 100))
+    return max(1, min(int(LIVE_MAX_CONTRACTS), n))
+
 def live_can_trade():
     today = datetime.now(timezone.utc).date().isoformat()
     if live_day["date"] != today:
@@ -267,7 +285,7 @@ def live_can_trade():
         state["live_status"] = "daily trade cap reached"
         return False
     lost = live_day["start_balance"] - live_balance(max_age=20)
-    if lost >= LIVE_MAX_DAILY_LOSS:
+    if lost >= LIVE_MAX_DAILY_LOSS * live_scale():
         live_day["stopped"] = True
         state["live_status"] = f"STOPPED: down ${lost:.2f} today"
         return False
@@ -292,7 +310,7 @@ def live_order(ticker, side, price, name=None):
         state["live_status"] = f"{name} done for today (down ${live_strat_down(name):.2f})"
         return None
     lim = min(99, int(round(price)) + int(LIVE_SLIP))
-    body = {"ticker": ticker, "action": "buy", "side": side, "count": int(LIVE_CONTRACTS), "type": "limit",
+    body = {"ticker": ticker, "action": "buy", "side": side, "count": live_size(price), "type": "limit",
             "client_order_id": str(uuid.uuid4()), "time_in_force": "immediate_or_cancel",
             ("yes_price" if side == "yes" else "no_price"): lim}
     resp = signed("POST", "/portfolio/orders", body)
@@ -324,8 +342,9 @@ def live_group_order(tk, side, px, names, t0):
     pend = live_pending.setdefault((tk, side, px), {"side": side, "sig": px, "t0": t0, "need": {}, "tries": 0,
                                                     "secs0": NOW["secs_left"]})
     for n in ok:
-        pend["need"][n] = pend["need"].get(n, 0) + int(LIVE_CONTRACTS)
-        fills.append({"strategy": n, "time": t0, "sig": px, "asked": int(LIVE_CONTRACTS), "filled": 0, "paid": None, "tk": tk})
+        sz = live_size(px)
+        pend["need"][n] = pend["need"].get(n, 0) + sz
+        fills.append({"strategy": n, "time": t0, "sig": px, "asked": sz, "filled": 0, "paid": None, "tk": tk})
     live_try_fill((tk, side, px), None)
 
 def live_book(tk):
@@ -754,7 +773,7 @@ def snapshot():
             "windows": [{k: w.get(k) for k in ("ticker", "open", "close", "target", "final", "result", "yes_open", "live")} for w in ws[-700:]],
             "paper": {"stats": ledger_stats(paper), "recent": paper[-12:][::-1], "contracts": PAPER_CONTRACTS},
             "live": {"on": LIVE, "strategy": ", ".join(LIVE_STRATEGIES), "status": state["live_status"],
-                     "contracts": LIVE_CONTRACTS, "hours": LIVE_HOURS or "24/7", "stop_each": LIVE_STOP_EACH, "stops": {n: stop_for(n) for n in LIVE_STRATEGIES}, "slip": LIVE_SLIP,
+                     "contracts": (f"{LIVE_RISK_PCT:g}% of ${live_day['start_balance']:.2f} (~{live_size(90)} at 90¢)" if LIVE_RISK_PCT and live_day.get("start_balance") else LIVE_CONTRACTS), "hours": LIVE_HOURS or "24/7", "stop_each": LIVE_STOP_EACH, "stops": {n: stop_for(n) for n in LIVE_STRATEGIES}, "slip": LIVE_SLIP,
                      "fills": fill_stats(), "today": {n: round(-live_strat_down(n), 2) for n in LIVE_STRATEGIES} if LIVE else {},
                      "stats": ledger_stats(live_trades), "recent": live_trades[-8:][::-1]},
         }
