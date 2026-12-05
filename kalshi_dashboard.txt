@@ -42,10 +42,10 @@ LIVE_STRATEGIES = [x.strip() for x in env("LIVE_STRATEGIES", "late_leader,late_s
 LIVE_CONTRACTS  = env("LIVE_CONTRACTS", 5)    # contracts per live trade, per strategy (only used when LIVE_RISK_PCT is 0)
 LIVE_RISK_PCT   = env("LIVE_RISK_PCT", 4.5)   # % of the day's starting balance per strategy per trade (compounds daily). 0 = fixed LIVE_CONTRACTS
 LIVE_MAX_CONTRACTS = env("LIVE_MAX_CONTRACTS", 50)   # safety cap per strategy per trade
-LIVE_BASE_BALANCE  = env("LIVE_BASE_BALANCE", 100.0) # the $ stops below are set for this balance and scale with it
+LIVE_BASE_BALANCE  = env("LIVE_BASE_BALANCE", 217.0) # the $ stops you set are for this balance; they scale with it
 LIVE_STOP_EACH  = env("LIVE_STOP_EACH", 5.0)  # $: a strategy stops for the day once IT is down this much (Central-time day)
 LIVE_STOP_OVERRIDES = {k.strip(): float(v) for k, v in (x.split(":") for x in env("LIVE_STOP_OVERRIDES", "late_stop50:10").split(",") if ":" in x)}
-stop_for = lambda name: round(LIVE_STOP_OVERRIDES.get(name, LIVE_STOP_EACH) * live_scale(), 2)   # late_stop50 gets $10, the rest $5 (at $100; scales with balance)
+stop_for = lambda name: round(LIVE_STOP_OVERRIDES.get(name, LIVE_STOP_EACH) * live_scale(), 2)   # late_stop50 gets $10, the rest $5 (at LIVE_BASE_BALANCE; scales with balance)
 LIVE_HOURS      = env("LIVE_HOURS", "08:30-23:00")   # real-money trading window, Central time ("" = 24/7). Paper always runs 24/7.
 LIVE_SLIP       = env("LIVE_SLIP", 1)         # cents above the signal price the bot will pay (limit order, never more)
 LIVE_MAX_TRADES_PER_DAY = env("LIVE_MAX_TRADES_PER_DAY", 200)
