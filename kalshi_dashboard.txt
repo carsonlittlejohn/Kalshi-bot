@@ -1057,12 +1057,49 @@ load();
 </script></div></body></html>"""
 
 
+LIVE_AUTO_FUND = env("LIVE_AUTO_FUND", True)  # move new deposits (they land on shard 0) to the shard BTC trades on
+
+def auto_fund_once():
+    """If cash is sitting on any shard other than the BTC one, move it over. Returns $ moved."""
+    ms = signed("GET", f"/markets?series_ticker={SERIES}&status=open&limit=1").get("markets", [])
+    idx = ms[0].get("exchange_index") if ms else None
+    if idx is None:
+        return 0.0
+    bal = signed("GET", "/portfolio/balance")
+    moved = 0.0
+    for b in bal.get("balance_breakdown", []):
+        sh = int(b.get("exchange_index", 0) or 0)
+        amt = float(b.get("balance", 0) or 0)
+        if sh == int(idx) or amt < 1:
+            continue
+        signed("POST", "/portfolio/intra_exchange_instance_transfer",
+               {"source": "event_contract", "destination": "event_contract", "amount": int(round(amt * 10000)),
+                "source_exchange_shard": sh, "destination_exchange_shard": int(idx),
+                "client_transfer_id": str(uuid.uuid4())})
+        moved += amt
+        live_log({"t": time.time(), "auto_fund": amt, "from": sh, "to": int(idx)})
+    if moved:
+        state["live_status"] = f"moved ${moved:.2f} of new deposits to the BTC shard"
+        _BAL["t"] = 0
+    return moved
+
+def auto_fund_loop():
+    while True:
+        try:
+            auto_fund_once()
+        except Exception as e:
+            live_log({"t": time.time(), "auto_fund_error": str(e)})
+        time.sleep(120)
+
+
 if __name__ == "__main__":
     if HOST != "127.0.0.1" and not DASH_PASSWORD:
         print("WARNING: dashboard is reachable from other devices without a password. Set DASH_PASSWORD.")
     if LIVE and not KALSHI_KEY_ID:
         raise SystemExit("LIVE=1 needs KALSHI_KEY_ID and a private key file (KALSHI_KEY_FILE).")
     threading.Thread(target=recorder, daemon=True).start()
+    if LIVE and LIVE_AUTO_FUND:
+        threading.Thread(target=auto_fund_loop, daemon=True).start()
     print(f"Recording {SERIES}  |  paper bot: {', '.join(STRATEGIES)}  |  live: {'ON (' + LIVE_STRATEGY + ')' if LIVE else 'off'}")
     print(f"Dashboard: http://localhost:{PORT}   (Ctrl+C to stop)   Data: {DATA}")
     if HOST == "127.0.0.1":
