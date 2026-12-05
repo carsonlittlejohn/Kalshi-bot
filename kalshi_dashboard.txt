@@ -118,8 +118,15 @@ def s_late_far(c):
         return None
     return s_late_leader(c)
 
+def s_late_85(c):
+    """late_leader, but only at 60-85c (skips 86-88c). Added Dec 5 2026: the price-band test showed 86-88c
+    lost in both halves of the backfill for both distance rules. Paper only, judged on trades from now on."""
+    sig = s_late_leader(c)
+    return sig if sig and sig[1] <= 85 else None
+
 STRATEGIES = {"late_leader": s_late_leader, "late_stop50": s_late_leader, "late_stop20": s_late_leader,
-              "late_far": s_late_far, "momentum_55": s_momentum_55, "late_tp95": s_late_leader}
+              "late_far": s_late_far, "momentum_55": s_momentum_55, "late_tp95": s_late_leader,
+              "late_85": s_late_85}
 # Take-profit (paper + live): same trades as late_leader, but sell as soon as our side's bid reaches this many cents.
 TAKES = {"late_tp95": 95}
 # Stop-loss test (paper): strategy name -> cents. Empty = no stops.
