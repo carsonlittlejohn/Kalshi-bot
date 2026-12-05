@@ -40,7 +40,7 @@ LIVE            = env("LIVE", False)          # real money. Leave False until pa
 LIVE_STRATEGY   = env("LIVE_STRATEGY", "late_leader")                # old single-strategy setting (still works)
 LIVE_STRATEGIES = [x.strip() for x in env("LIVE_STRATEGIES", "late_leader,late_stop50,late_stop20,late_far").split(",") if x.strip()]
 LIVE_CONTRACTS  = env("LIVE_CONTRACTS", 5)    # contracts per live trade, per strategy (only used when LIVE_RISK_PCT is 0)
-LIVE_RISK_PCT   = env("LIVE_RISK_PCT", 4.5)   # % of the day's starting balance per strategy per trade (compounds daily). 0 = fixed LIVE_CONTRACTS
+LIVE_RISK_PCT   = env("LIVE_RISK_PCT", 4.5)   # % of the account per strategy per trade (compounds every trade). 0 = fixed LIVE_CONTRACTS
 LIVE_MAX_CONTRACTS = env("LIVE_MAX_CONTRACTS", 50)   # safety cap per strategy per trade
 LIVE_BASE_BALANCE  = env("LIVE_BASE_BALANCE", 217.0) # the $ stops you set are for this balance; they scale with it
 LIVE_STOP_EACH  = env("LIVE_STOP_EACH", 5.0)  # $: a strategy stops for the day once IT is down this much (Central-time day)
@@ -49,7 +49,7 @@ stop_for = lambda name: round(LIVE_STOP_OVERRIDES.get(name, LIVE_STOP_EACH) * li
 LIVE_HOURS      = env("LIVE_HOURS", "08:30-23:00")   # real-money trading window, Central time ("" = 24/7). Paper always runs 24/7.
 LIVE_SLIP       = env("LIVE_SLIP", 1)         # cents above the signal price the bot will pay (limit order, never more)
 LIVE_MAX_TRADES_PER_DAY = env("LIVE_MAX_TRADES_PER_DAY", 200)
-LIVE_MAX_DAILY_LOSS     = env("LIVE_MAX_DAILY_LOSS", 20.0)   # $: whole account stops for the day past this
+LIVE_MAX_DAILY_LOSS     = env("LIVE_MAX_DAILY_LOSS", 20.0)   # $ at LIVE_BASE_BALANCE: whole account stops for the day once it falls this far below today's high (scales with the account)
 KALSHI_KEY_ID   = env("KALSHI_KEY_ID", "")
 KALSHI_KEY_FILE = env("KALSHI_KEY_FILE", "kalshi_private_key.pem")
 # ================================================================
@@ -227,7 +227,7 @@ def _signed_once(method, path, body=None):
     except HTTPError as e:
         raise RuntimeError(f"Kalshi {e.code}: {e.read().decode()[:300]}")
 
-live_day = {"date": None, "start_balance": None, "trades": 0, "stopped": False}
+live_day = {"date": None, "start_balance": None, "equity": None, "peak": None, "trades": 0, "stopped": False}
 from zoneinfo import ZoneInfo as _ZI
 _CT = _ZI("America/Chicago")
 ct_day = lambda t: datetime.fromtimestamp(t, _CT).strftime("%Y-%m-%d")
@@ -260,34 +260,46 @@ def live_balance(max_age=0):
     _BAL["t"] = time.time()
     return _BAL["v"]
 
+def live_equity(max_age=20):
+    """Account value right now: cash + what we paid for trades still open (last hour). Drives sizing and stops."""
+    cash = live_balance(max_age=max_age)
+    cutoff = time.time() - 3600
+    open_cost = sum(t["cost"] + t["fee"] for t in live_trades if t.get("pnl") is None and t["time"] > cutoff)
+    return cash + open_cost
+
 def live_scale():
-    """How big the account is vs LIVE_BASE_BALANCE, using the day's starting balance (1.0 when sizing is fixed)."""
-    b = live_day.get("start_balance")
-    if not LIVE_RISK_PCT or not b or LIVE_BASE_BALANCE <= 0:
+    """How big the account is right now vs LIVE_BASE_BALANCE (1.0 when sizing is fixed)."""
+    e = live_day.get("equity")
+    if not LIVE_RISK_PCT or not e or LIVE_BASE_BALANCE <= 0:
         return 1.0
-    return b / LIVE_BASE_BALANCE
+    return e / LIVE_BASE_BALANCE
 
 def live_size(price):
-    """Contracts per strategy for this trade: LIVE_RISK_PCT of the day's starting balance at this price."""
-    b = live_day.get("start_balance")
-    if not LIVE_RISK_PCT or not b:
+    """Contracts per strategy for this trade: LIVE_RISK_PCT of the account RIGHT NOW (compounds every trade)."""
+    e = live_day.get("equity")
+    if not LIVE_RISK_PCT or not e:
         return int(LIVE_CONTRACTS)
-    n = int(b * LIVE_RISK_PCT / 100 / (max(1.0, float(price)) / 100))
+    n = int(e * LIVE_RISK_PCT / 100 / (max(1.0, float(price)) / 100))
     return max(1, min(int(LIVE_MAX_CONTRACTS), n))
 
 def live_can_trade():
-    today = datetime.now(timezone.utc).date().isoformat()
+    today = ct_day(time.time())                    # new day at midnight Central
     if live_day["date"] != today:
-        live_day.update(date=today, start_balance=live_balance(), trades=0, stopped=False)
+        e0 = live_equity(max_age=0)
+        live_day.update(date=today, start_balance=e0, equity=e0, peak=e0, trades=0, stopped=False)
     if live_day["stopped"]:
         return False
     if live_day["trades"] >= LIVE_MAX_TRADES_PER_DAY:
         state["live_status"] = "daily trade cap reached"
         return False
-    lost = live_day["start_balance"] - live_balance(max_age=20)
-    if lost >= LIVE_MAX_DAILY_LOSS * live_scale():
+    e = live_equity()
+    live_day["equity"] = e
+    live_day["peak"] = max(live_day.get("peak") or e, e)
+    drop = live_day["peak"] - e                    # trailing: measured from today's HIGH, not the morning balance
+    limit = LIVE_MAX_DAILY_LOSS * live_scale()
+    if drop >= limit:
         live_day["stopped"] = True
-        state["live_status"] = f"STOPPED: down ${lost:.2f} today"
+        state["live_status"] = f"STOPPED: down ${drop:.2f} from today's high ${live_day['peak']:.2f} (limit ${limit:.2f})"
         return False
     return True
 
@@ -773,7 +785,7 @@ def snapshot():
             "windows": [{k: w.get(k) for k in ("ticker", "open", "close", "target", "final", "result", "yes_open", "live")} for w in ws[-700:]],
             "paper": {"stats": ledger_stats(paper), "recent": paper[-12:][::-1], "contracts": PAPER_CONTRACTS},
             "live": {"on": LIVE, "strategy": ", ".join(LIVE_STRATEGIES), "status": state["live_status"],
-                     "contracts": (f"{LIVE_RISK_PCT:g}% of ${live_day['start_balance']:.2f} (~{live_size(90)} at 90¢)" if LIVE_RISK_PCT and live_day.get("start_balance") else LIVE_CONTRACTS), "hours": LIVE_HOURS or "24/7", "stop_each": LIVE_STOP_EACH, "stops": {n: stop_for(n) for n in LIVE_STRATEGIES}, "slip": LIVE_SLIP,
+                     "contracts": (f"{LIVE_RISK_PCT:g}% of ${live_day['equity']:.2f} (~{live_size(90)} at 90¢) · today's high ${live_day['peak']:.2f} · account stop at -${LIVE_MAX_DAILY_LOSS * live_scale():.2f} from high" if LIVE_RISK_PCT and live_day.get("equity") else LIVE_CONTRACTS), "hours": LIVE_HOURS or "24/7", "stop_each": LIVE_STOP_EACH, "stops": {n: stop_for(n) for n in LIVE_STRATEGIES}, "slip": LIVE_SLIP,
                      "fills": fill_stats(), "today": {n: round(-live_strat_down(n), 2) for n in LIVE_STRATEGIES} if LIVE else {},
                      "stats": ledger_stats(live_trades), "recent": live_trades[-8:][::-1]},
         }
