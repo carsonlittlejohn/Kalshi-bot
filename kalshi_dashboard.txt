@@ -291,8 +291,14 @@ def live_order(ticker, side, price, name=None):
     state["live_status"] = f"on · {live_day['trades']} orders today"
     return resp
 
+LIVE_SLIP_MAX  = env("LIVE_SLIP_MAX", 3)      # most cents above the signal price we'll chase a fill
+LIVE_MAX_PRICE = env("LIVE_MAX_PRICE", 90)    # never pay more than this per contract
+LIVE_RETRIES   = env("LIVE_RETRIES", 8)       # extra tries in the same window if the first order got nothing
+live_pending = {}                              # ticker -> {"side","sig","t0","need":{strategy: contracts},"tries"}
+
 def live_group_order(tk, side, px, names, t0):
-    """Buy for several strategies at once; split what fills between them, LIVE_CONTRACTS each in order."""
+    """Buy for several strategies at once; split what fills between them, LIVE_CONTRACTS each in order.
+    Anything that doesn't fill is kept 'pending' and retried on later polls while the price is still OK."""
     if not live_hours_ok():
         state["live_status"] = f"outside trading hours ({LIVE_HOURS} Central) · paper keeps running"
         return
@@ -304,21 +310,59 @@ def live_group_order(tk, side, px, names, t0):
             state["live_status"] = f"{n} done for today (down ${live_strat_down(n):.2f})"
     if not ok:
         return
-    each = int(LIVE_CONTRACTS); count = each * len(ok)
-    lim = min(99, int(round(px)) + int(LIVE_SLIP))
-    got, fp, fee_all, oid = v2_order(tk, side, "buy", lim, count)
-    live_day["trades"] += 1
-    state["live_status"] = f"on · last order {got}/{count} filled @ {fp}¢"
-    left = got
+    pend = live_pending.setdefault((tk, side), {"side": side, "sig": px, "t0": t0, "need": {}, "tries": 0})
     for n in ok:
-        k = min(each, left); left -= k
-        fills.append({"strategy": n, "time": t0, "sig": px, "asked": each, "filled": k, "paid": fp if k else None})
-        if k:
-            live_trades.append({"strategy": n, "ticker": tk, "time": t0, "side": side, "price": fp, "sig_price": px,
-                                "contracts": k, "cost": round(k * fp / 100, 2),
-                                "fee": round(fee_all * k / got, 2) if got else fee_dollars(k, fp),
-                                "result": None, "pnl": None, "order_id": oid})
-    _BAL["t"] = 0                              # refresh balance next time
+        pend["need"][n] = pend["need"].get(n, 0) + int(LIVE_CONTRACTS)
+        fills.append({"strategy": n, "time": t0, "sig": px, "asked": int(LIVE_CONTRACTS), "filled": 0, "paid": None, "tk": tk})
+    live_try_fill(tk, side, None)
+
+def live_try_fill(tk, side, ask):
+    """Send one IOC buy for everything still needed on this ticker/side. Limit = signal + LIVE_SLIP_MAX (capped)."""
+    pend = live_pending.get((tk, side))
+    if not pend:
+        return
+    count = sum(pend["need"].values())
+    if count <= 0:
+        live_pending.pop((tk, side), None); return
+    cap = min(int(LIVE_MAX_PRICE), int(round(pend["sig"])) + int(LIVE_SLIP_MAX))
+    if ask is not None and ask > cap:
+        state["live_status"] = f"waiting · ask {ask}¢ above our max {cap}¢ (try {pend['tries']}/{int(LIVE_RETRIES)})"
+        return
+    pend["tries"] += 1
+    got, fp, fee_all, oid = v2_order(tk, side, "buy", cap, count)
+    if got:
+        live_day["trades"] += 1
+    state["live_status"] = f"on · order {got}/{count} filled" + (f" @ {fp}¢" if got else f" (max {cap}¢, try {pend['tries']})")
+    left = got
+    for n in list(pend["need"]):
+        k = min(pend["need"][n], left)
+        if not k:
+            continue
+        left -= k; pend["need"][n] -= k
+        for f in reversed(fills):
+            if f["strategy"] == n and f.get("tk") == tk:
+                f["filled"] += k; f["paid"] = fp; break
+        live_trades.append({"strategy": n, "ticker": tk, "time": pend["t0"], "side": side, "price": fp, "sig_price": pend["sig"],
+                            "contracts": k, "cost": round(k * fp / 100, 2),
+                            "fee": round(fee_all * k / got, 2) if got else fee_dollars(k, fp),
+                            "result": None, "pnl": None, "order_id": oid})
+    pend["need"] = {n: c for n, c in pend["need"].items() if c > 0}
+    if not pend["need"] or pend["tries"] > int(LIVE_RETRIES):
+        live_pending.pop((tk, side), None)
+    _BAL["t"] = 0
+
+def live_retry(tk, mk, secs_left):
+    """Called every poll: retry unfilled orders for the current window while there's time and the price is OK."""
+    for key in list(live_pending):
+        ptk, side = key
+        if ptk != tk or not secs_left or secs_left < 45:
+            live_pending.pop(key, None); continue
+        ask = mk.get("yes_ask") if side == "yes" else mk.get("no_ask")
+        if ask:
+            try:
+                live_try_fill(tk, side, ask)
+            except Exception as e:
+                state["live_status"] = f"LIVE RETRY ERROR: {e}"
 
 def v2_order(tk, our_side, action, cents, count, reduce=False):
     """Kalshi V2 order (POST /portfolio/events/orders). V2 only speaks YES: 'bid' = buy YES, 'ask' = sell YES.
@@ -336,9 +380,20 @@ def v2_order(tk, our_side, action, cents, count, reduce=False):
             "client_order_id": str(uuid.uuid4())}
     if reduce:
         body["reduce_only"] = True
-    r = signed("POST", "/portfolio/events/orders", body)
-    r = r.get("order", r)
-    filled = int(round(float(r.get("fill_count") or 0)))
+    raw = signed("POST", "/portfolio/events/orders", body)
+    try:
+        with open(os.path.join(HERE, "data", "live_orders.log"), "a") as f:
+            f.write(json.dumps({"t": time.time(), "sent": body, "got": raw}) + "\n")
+    except Exception:
+        pass
+    r = raw.get("order", raw) if isinstance(raw, dict) else {}
+    filled = 0
+    for k in ("fill_count", "fill_count_fp", "filled_count", "taker_fill_count"):
+        try:
+            if r.get(k) not in (None, ""):
+                filled = int(round(float(r[k]))); break
+        except (TypeError, ValueError):
+            pass
     paid = float(cents)
     try:
         v = float(r["average_fill_price"]) * 100           # reported in YES terms (or our side's); work out which
@@ -522,6 +577,8 @@ def recorder():
                             except Exception as e:
                                 state["live_status"] = f"LIVE STOP ERROR: {e}"
                 # ---- strategies ----
+                if LIVE and live_pending:
+                    live_retry(tk, mk, secs_left)
                 if price and mk["target"] and secs_left and secs_left > 15:
                     done_ws = sorted((x for x in windows.values() if x.get("result") and x["close"] and x["close"] < close),
                                      key=lambda x: x["close"])
