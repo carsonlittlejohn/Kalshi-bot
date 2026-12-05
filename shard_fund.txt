@@ -1,0 +1,37 @@
+# Move your Kalshi cash to the "shard" (exchange index) the BTC 15-minute markets trade on.
+# Kalshi now splits accounts into shards; deposits land on shard 0, and API orders aren't funded automatically.
+# Usage:  python3 shard_fund.py            -> shows balances per shard and which shard BTC trades on (moves nothing)
+#         python3 shard_fund.py move       -> moves ALL cash from shard 0 to the BTC shard
+#         python3 shard_fund.py move 50    -> moves $50
+import os, sys, uuid
+for ln in open("/etc/systemd/system/kalshi.service.d/live.conf"):
+    ln = ln.strip()
+    if ln.startswith("Environment=") and "=" in ln[12:]:
+        k, v = ln[12:].split("=", 1)
+        os.environ.setdefault(k, v)
+sys.path.insert(0, "/opt/kalshi")
+import kalshi_dashboard as k
+
+bal = k.signed("GET", "/portfolio/balance")
+parts = {b.get("exchange_index", 0): float(b.get("balance", 0)) for b in bal.get("balance_breakdown", [])}
+print("Balance by shard:", {i: f"${v:.2f}" for i, v in sorted(parts.items())} or "(no breakdown)",
+      "| total", f"${bal.get('balance', 0) / 100:.2f}")
+ms = k.signed("GET", f"/markets?series_ticker={k.SERIES}&status=open&limit=1").get("markets", [])
+idx = ms[0].get("exchange_index") if ms else None
+print("BTC 15-min market", ms[0]["ticker"] if ms else "?", "trades on shard:", idx)
+if idx is None:
+    sys.exit("Couldn't find the BTC market's shard. Screenshot this and send it to Claude.")
+if len(sys.argv) > 1 and sys.argv[1] == "move":
+    if idx == 0:
+        sys.exit("BTC already trades on shard 0, nothing to move.")
+    have = parts.get(0, 0.0)
+    amt = float(sys.argv[2]) if len(sys.argv) > 2 else have
+    amt = min(amt, have)
+    if amt <= 0:
+        sys.exit("No cash on shard 0 to move.")
+    r = k.signed("POST", "/portfolio/intra_exchange_instance_transfer",
+                 {"source": "event_contract", "destination": "event_contract", "amount": int(round(amt * 10000)),
+                  "source_exchange_shard": 0, "destination_exchange_shard": int(idx),
+                  "client_transfer_id": str(uuid.uuid4())})
+    print(f"Moved ${amt:.2f} from shard 0 to shard {idx}. Transfer id:", r.get("transfer_id"))
+    print("Run 'python3 shard_fund.py' again in a few seconds to see the new balances.")
