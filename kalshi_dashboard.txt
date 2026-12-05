@@ -322,7 +322,7 @@ def live_book(tk):
     """Fresh order book straight from Kalshi (the public market list can lag a few seconds).
     Kalshi only lists BIDS: best YES ask = 100 - best NO bid, best NO ask = 100 - best YES bid.
     Returns (yes_ask, no_ask, depth at those prices, raw)."""
-    raw = signed("GET", f"/markets/{tk}/orderbook?depth=5")
+    raw = signed("GET", f"/markets/{tk}/orderbook")
     ob = raw.get("orderbook_fp") or raw.get("orderbook") or {}
     def lvls(name):
         for k, mult in ((name + "_dollars", 100.0), (name, 1.0)):
@@ -361,17 +361,17 @@ def live_try_fill(key, ask):
     try:                                           # use the real-time book, not the lagging market list
         ya, na, qty, rawbook = live_book(tk)
         bask = ya if side == "yes" else na
-        live_log({"t": time.time(), "book": tk, "side": side, "sig": pend["sig"], "list_ask": ask, "book_ask": bask,
-                  "qty": qty["yes_ask_qty" if side == "yes" else "no_ask_qty"]})
-        if bask is None:
-            state["live_status"] = f"waiting · nobody selling {side.upper()} right now"
-            return
-        ask = bask
+        rec = {"t": time.time(), "book": tk, "side": side, "sig": pend["sig"], "list_ask": ask, "book_ask": bask,
+               "qty": qty["yes_ask_qty" if side == "yes" else "no_ask_qty"]}
+        if bask is None or abs(bask - (ask if ask is not None else pend["sig"])) >= 10:
+            rec["raw"] = rawbook                   # big disagreement: keep the whole book to check later
+        live_log(rec)
+        if bask is not None:
+            ask = bask
     except Exception as e:
         live_log({"t": time.time(), "book_error": str(e)})
-    if ask is not None and ask > cap:
-        state["live_status"] = f"waiting · ask {ask}¢ above our max {cap}¢ (try {pend['tries']}/{int(LIVE_RETRIES)})"
-        return
+    # If the book looks too expensive we still send the order: it's limit + immediate-or-cancel, so it can
+    # never pay more than our max. Worst case it fills nothing and we try again next poll.
     if ask is not None and ask < pend["sig"]:
         # Cheaper than the signal: only OK if each strategy's own rules still say buy with the LIVE price
         # (still the leading side, BTC still far enough from target, price still in range).
