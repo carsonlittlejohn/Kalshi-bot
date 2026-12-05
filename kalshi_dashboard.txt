@@ -294,7 +294,7 @@ def live_order(ticker, side, price, name=None):
 LIVE_SLIP_MAX  = env("LIVE_SLIP_MAX", 3)      # most cents above the signal price we'll chase a fill
 LIVE_MAX_PRICE = env("LIVE_MAX_PRICE", 90)    # never pay more than this per contract
 LIVE_RETRIES   = env("LIVE_RETRIES", 8)       # extra tries in the same window if the first order got nothing
-LIVE_DIP_MAX   = env("LIVE_DIP_MAX", 3)       # if our side gets this many cents CHEAPER than the signal, the move is turning: stop chasing
+NOW = {"dist": None, "secs_left": None}       # BTC vs target right now (updated every poll)
 live_pending = {}                              # (ticker, side, signal price) -> {"side","sig","t0","need":{strategy: contracts},"tries"}
 
 def live_group_order(tk, side, px, names, t0):
@@ -311,7 +311,8 @@ def live_group_order(tk, side, px, names, t0):
             state["live_status"] = f"{n} done for today (down ${live_strat_down(n):.2f})"
     if not ok:
         return
-    pend = live_pending.setdefault((tk, side, px), {"side": side, "sig": px, "t0": t0, "need": {}, "tries": 0})
+    pend = live_pending.setdefault((tk, side, px), {"side": side, "sig": px, "t0": t0, "need": {}, "tries": 0,
+                                                    "secs0": NOW["secs_left"]})
     for n in ok:
         pend["need"][n] = pend["need"].get(n, 0) + int(LIVE_CONTRACTS)
         fills.append({"strategy": n, "time": t0, "sig": px, "asked": int(LIVE_CONTRACTS), "filled": 0, "paid": None, "tk": tk})
@@ -371,10 +372,27 @@ def live_try_fill(key, ask):
     if ask is not None and ask > cap:
         state["live_status"] = f"waiting · ask {ask}¢ above our max {cap}¢ (try {pend['tries']}/{int(LIVE_RETRIES)})"
         return
-    if ask is not None and ask < pend["sig"] - int(LIVE_DIP_MAX):
-        live_pending.pop(key, None)
-        state["live_status"] = f"skipped · price fell to {ask}¢ from {pend['sig']}¢ signal (trade turning against us)"
-        return
+    if ask is not None and ask < pend["sig"]:
+        # Cheaper than the signal: only OK if each strategy's own rules still say buy with the LIVE price
+        # (still the leading side, BTC still far enough from target, price still in range).
+        still = {}
+        for n, c in pend["need"].items():
+            fn = STRATEGIES.get(n)
+            ctx = {"secs_left": pend.get("secs0") or NOW["secs_left"], "dist": NOW["dist"], "prev": None,
+                   "yes_ask": ask if side == "yes" else None, "no_ask": ask if side == "no" else None}
+            sig = fn(ctx) if fn else None
+            if sig and sig[0] == side:
+                still[n] = c
+        dropped = [n for n in pend["need"] if n not in still]
+        if dropped:
+            d = NOW["dist"]
+            state["live_status"] = (f"skipped {', '.join(dropped)} · now {ask}¢, BTC {d:+.3f}% from target "
+                                    f"(rules no longer say buy)" if d is not None else f"skipped {', '.join(dropped)}")
+        pend["need"] = still
+        if not still:
+            live_pending.pop(key, None)
+            return
+        count = sum(still.values())
     pend["tries"] += 1
     got, fp, fee_all, oid = v2_order(tk, side, "buy", cap, count)
     if got:
@@ -624,6 +642,8 @@ def recorder():
                             except Exception as e:
                                 state["live_status"] = f"LIVE STOP ERROR: {e}"
                 # ---- strategies ----
+                NOW["secs_left"] = secs_left
+                NOW["dist"] = (price - mk["target"]) / mk["target"] * 100 if price and mk["target"] else None
                 if LIVE and live_pending:
                     live_retry(tk, mk, secs_left)
                 if price and mk["target"] and secs_left and secs_left > 15:
