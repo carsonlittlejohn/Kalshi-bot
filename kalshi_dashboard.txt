@@ -40,7 +40,7 @@ LIVE            = env("LIVE", False)          # real money. Leave False until pa
 LIVE_STRATEGY   = env("LIVE_STRATEGY", "late_leader")                # old single-strategy setting (still works)
 LIVE_STRATEGIES = [x.strip() for x in env("LIVE_STRATEGIES", "late_leader,late_stop50,late_stop20,late_far").split(",") if x.strip()]
 LIVE_CONTRACTS  = env("LIVE_CONTRACTS", 5)    # contracts per live trade, per strategy (only used when LIVE_RISK_PCT is 0)
-LIVE_RISK_PCT   = env("LIVE_RISK_PCT", 4.5)   # % of the account per strategy per trade (compounds every trade). 0 = fixed LIVE_CONTRACTS
+LIVE_RISK_PCT   = env("LIVE_RISK_PCT", 0.0)   # % of the account per strategy per trade (compounds every trade). 0 = fixed LIVE_CONTRACTS
 LIVE_MAX_CONTRACTS = env("LIVE_MAX_CONTRACTS", 50)   # safety cap per strategy per trade
 LIVE_BASE_BALANCE  = env("LIVE_BASE_BALANCE", 217.0) # the $ stops you set are for this balance; they scale with it
 LIVE_STOP_EACH  = env("LIVE_STOP_EACH", 5.0)  # $: a strategy stops for the day once IT is down this much (Central-time day)
@@ -295,11 +295,12 @@ def live_can_trade():
     e = live_equity()
     live_day["equity"] = e
     live_day["peak"] = max(live_day.get("peak") or e, e)
-    drop = live_day["peak"] - e                    # trailing: measured from today's HIGH, not the morning balance
+    ref = live_day["peak"] if LIVE_RISK_PCT else live_day["start_balance"]   # compounding: from today's high; fixed: from the day's start
+    drop = ref - e
     limit = LIVE_MAX_DAILY_LOSS * live_scale()
     if drop >= limit:
         live_day["stopped"] = True
-        state["live_status"] = f"STOPPED: down ${drop:.2f} from today's high ${live_day['peak']:.2f} (limit ${limit:.2f})"
+        state["live_status"] = f"STOPPED: down ${drop:.2f} from ${ref:.2f} (limit ${limit:.2f})"
         return False
     return True
 
