@@ -1,0 +1,118 @@
+# Why did we lose today? Live + paper breakdown for the BTC Kalshi bot.
+# Usage: python3 loss_review.py [YYYY-MM-DD]     (day is Central time; default = today)
+import csv, json, math, os, sys
+from collections import defaultdict
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+CT = ZoneInfo("America/Chicago")
+os.chdir("/opt/kalshi")
+DAY = sys.argv[1] if len(sys.argv) > 1 else datetime.now(CT).strftime("%Y-%m-%d")
+day_of = lambda ts: datetime.fromtimestamp(ts, CT).strftime("%Y-%m-%d")
+hm = lambda ts: datetime.fromtimestamp(ts, CT).strftime("%H:%M")
+load = lambda f: json.load(open(f)) if os.path.exists(f) else []
+P = [t for t in load("data/paper_trades.json") if t.get("result")]
+L = [t for t in load("data/live_trades.json") if t.get("result")]
+LATE = ["late_leader", "late_stop50", "late_stop20", "late_far"]
+
+def summ(T):
+    if not T:
+        return "   –"
+    w = sum(t["result"] in ("win", "took") for t in T); c = sum(t["result"] == "cut" for t in T)
+    l = len(T) - w - c; pnl = sum(t["pnl"] or 0 for t in T); ctr = sum(t["contracts"] for t in T) or 1
+    px = sum(t["price"] for t in T) / len(T)
+    return f"{len(T):4} {w:3}-{l}-{c:<3} win {w/len(T)*100:3.0f}% · avg {px:4.1f}¢ · ${pnl:+8.2f} · {pnl/ctr*100:+5.1f}¢/ctr"
+
+# ---------------- 1) LIVE TODAY ----------------
+print(f"================ LIVE (real money) · {DAY} · times Central ================")
+LT = [t for t in L if day_of(t["time"]) == DAY]
+print("strategy        n  W-L-cut")
+for s in LATE:
+    print(f"{s:13} {summ([t for t in LT if t['strategy'] == s])}")
+tot = sum(t["pnl"] for t in LT)
+won = sum(t["pnl"] for t in LT if t["pnl"] > 0); lost = sum(t["pnl"] for t in LT if t["pnl"] < 0)
+print(f"TOTAL ${tot:+.2f}  (wins ${won:+.2f}, losses/cuts ${lost:+.2f})")
+pdist = {(t["strategy"], t["ticker"]): t for t in P}
+print("\nEvery live window that lost money (all strategies combined):")
+byw = defaultdict(list)
+for t in LT:
+    byw[t["ticker"]].append(t)
+bad = sorted((w for w in byw.values() if sum(t["pnl"] for t in w) < 0), key=lambda w: w[0]["time"])
+for w in bad:
+    t0 = w[0]; p = pdist.get(("late_leader", t0["ticker"])) or {}
+    d = p.get("dist")
+    who = ", ".join(t["strategy"].replace("late_", "") + " " + t["result"] for t in w)
+    dtxt = f"BTC {abs(d):.3f}% from line" if d is not None else "dist ?"
+    side = "UP  " if t0["side"] == "yes" else "DOWN"
+    print(f"  {hm(t0['time'])} {side} @ {t0['price']:.0f}¢  {dtxt}  ${sum(t['pnl'] for t in w):+7.2f}  ({who})")
+gw = [w for w in byw.values() if sum(t["pnl"] for t in w) >= 0]
+if gw and bad:
+    avg_g = sum(sum(t["pnl"] for t in w) for w in gw) / len(gw)
+    avg_b = sum(sum(t["pnl"] for t in w) for w in bad) / len(bad)
+    print(f"\nAvg winning window ${avg_g:+.2f} · avg losing window ${avg_b:+.2f} → one loss erases {abs(avg_b/avg_g):.1f} wins")
+    print(f"Windows today: {len(gw)} good, {len(bad)} bad ({len(gw)/(len(gw)+len(bad))*100:.0f}% good)")
+
+# ---------------- 2) PAPER late_leader: today vs history ----------------
+LL = [t for t in P if t["strategy"] == "late_leader"]
+T, H = [t for t in LL if day_of(t["time"]) == DAY], [t for t in LL if day_of(t["time"]) < DAY]
+print(f"\n================ PAPER late_leader (every signal) ================")
+print(f"today   {summ(T)}\nbefore  {summ(H)}")
+if H:
+    p = sum(t["result"] == "win" for t in H) / len(H)
+    be = sum(t["price"] for t in H) / len(H) + 0.7
+    print(f"Before today it won {p*100:.1f}% and needed about {be:.0f}% to break even (avg price + fees).")
+    if T:
+        n, k = len(T), sum(t["result"] == "win" for t in T)
+        prob = sum(math.comb(n, i) * p**i * (1-p)**(n-i) for i in range(k + 1))
+        print(f"Chance of a day this bad or worse ({k}/{n}) if nothing changed: {prob*100:.0f}%"
+              f"  → {'normal bad luck' if prob > 0.10 else 'unusual – something may be different today' if prob > 0.02 else 'very unusual'}")
+
+def bands(title, key, cuts):
+    print(f"\n{title}            TODAY                                        BEFORE")
+    for lo, hi, lab in cuts:
+        f = lambda X: [t for t in X if key(t) is not None and lo <= key(t) < hi]
+        print(f"  {lab:10} {summ(f(T)):46} {summ(f(H))}")
+bands("by price", lambda t: t["price"], [(60, 76, "60-75¢"), (76, 86, "76-85¢"), (86, 89, "86-88¢")])
+bands("by distance", lambda t: abs(t["dist"]) if t.get("dist") is not None else None,
+      [(0.10, 0.15, "0.10-0.15%"), (0.15, 0.25, "0.15-0.25%"), (0.25, 9, "0.25%+")])
+bands("by hour (CT)", lambda t: datetime.fromtimestamp(t["time"], CT).hour,
+      [(0, 6, "0-6"), (6, 12, "6-12"), (12, 18, "12-18"), (18, 24, "18-24")])
+bands("by side", lambda t: 1 if t["side"] == "yes" else 0, [(1, 2, "UP"), (0, 1, "DOWN")])
+
+# ---------------- 3) Did the stops help or hurt? ----------------
+print("\n================ STOPS (paper, today) ================")
+ll = {t["ticker"]: t for t in T}
+for s in ("late_stop50", "late_stop20"):
+    cuts = [t for t in P if t["strategy"] == s and day_of(t["time"]) == DAY and t["result"] == "cut"]
+    saved = [t for t in cuts if ll.get(t["ticker"], {}).get("result") == "loss"]
+    hurt = [t for t in cuts if ll.get(t["ticker"], {}).get("result") == "win"]
+    net = sum(t["pnl"] - ll[t["ticker"]]["pnl"] for t in cuts if t["ticker"] in ll)
+    print(f"{s}: {len(cuts)} cuts · {len(saved)} saved a loser · {len(hurt)} sold a winner early · net vs holding ${net:+.2f}")
+
+# ---------------- 4) Was BTC choppier today? ----------------
+print("\n================ BTC MOVE IN THE LAST 4 MIN OF EACH WINDOW ================")
+first, last, tgt, dayof = {}, {}, {}, {}
+try:
+    with open("data/ticks.csv") as f:
+        for r in csv.DictReader(f):
+            try:
+                s, px, tk = float(r["secs_left"]), float(r["btc_avg"]), r["ticker"]
+            except (ValueError, KeyError):
+                continue
+            if 0 < s <= 240:
+                if tk not in first:
+                    first[tk] = px; tgt[tk] = float(r["target"] or 0)
+                    dayof[tk] = datetime.fromisoformat(r["time_utc"]).astimezone(CT).strftime("%Y-%m-%d")
+                last[tk] = px
+except FileNotFoundError:
+    print("no ticks.csv")
+mv = defaultdict(list)
+for tk in first:
+    if tgt.get(tk):
+        mv[dayof[tk]].append(abs(last[tk] - first[tk]) / tgt[tk] * 100)
+med = lambda X: sorted(X)[len(X)//2] if X else 0
+days = sorted(mv)[-8:]
+for d in days:
+    X = mv[d]; big = sum(x >= 0.10 for x in X)
+    print(f"  {d}{' ← today' if d == DAY else '        '}  median {med(X):.3f}%  · windows moving 0.10%+: {big}/{len(X)} ({big/len(X)*100:.0f}%)")
+print("(a 0.10%+ move in the last 4 min is enough to flip a trade that entered right at the 0.10% line)")
