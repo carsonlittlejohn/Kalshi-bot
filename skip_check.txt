@@ -1,0 +1,51 @@
+# Would last night's live-entry rules have avoided today's losers?
+# Old rules (until Dec 5 morning): skip if our side got 3c+ CHEAPER than the signal (move turning),
+# and never pay more than signal+3c or 90c. Now: always buy, chase up to signal+5c / 95c.
+# Usage: python3 skip_check.py [YYYY-MM-DD]   (Central day; "all" = every live trade)
+import json, os, sys
+from collections import defaultdict
+from datetime import datetime
+from zoneinfo import ZoneInfo
+CT = ZoneInfo("America/Chicago")
+os.chdir("/opt/kalshi")
+DAY = sys.argv[1] if len(sys.argv) > 1 else datetime.now(CT).strftime("%Y-%m-%d")
+day_of = lambda ts: datetime.fromtimestamp(ts, CT).strftime("%Y-%m-%d")
+hm = lambda ts: datetime.fromtimestamp(ts, CT).strftime("%H:%M")
+L = [t for t in json.load(open("data/live_trades.json")) if t.get("result") and t.get("sig_price") is not None]
+if DAY != "all":
+    L = [t for t in L if day_of(t["time"]) == DAY]
+
+def why(t):
+    sig, px = t["sig_price"], t["price"]
+    if px < sig - 3:
+        return "DIP"            # price had fallen 3c+ below the signal: old bot walked away
+    if px > min(90, sig + 3):
+        return "CHASE"          # paid more than the old bot allowed
+    return None
+
+W = defaultdict(list)
+for t in L:
+    W[(t["ticker"], t["side"])].append(t)
+rows = {"DIP": [], "CHASE": [], None: []}
+print(f"=========== LIVE WINDOWS · {DAY} · Central ===========")
+print("time  side  signal  paid   $ (all strats)   old rules")
+for k, ts in sorted(W.items(), key=lambda kv: kv[1][0]["time"]):
+    t0 = ts[0]; pnl = sum(t["pnl"] for t in ts)
+    tag = why(t0)
+    rows[tag].append(pnl)
+    print(f"{hm(t0['time'])} {'UP  ' if t0['side']=='yes' else 'DOWN'}  {t0['sig_price']:4.0f}¢  {t0['price']:4.0f}¢  ${pnl:+8.2f}   "
+          f"{'SKIP (price dipped)' if tag=='DIP' else 'SKIP (paid too much)' if tag=='CHASE' else 'take'}")
+
+def s(X):
+    if not X:
+        return "  0 windows"
+    w = sum(x > 0 for x in X)
+    return f"{len(X):3} windows · {w} won / {len(X)-w} lost · ${sum(X):+.2f}"
+print("\nSUMMARY")
+print(f"  old bot would TAKE         {s(rows[None])}")
+print(f"  skipped: price dipped      {s(rows['DIP'])}")
+print(f"  skipped: paid too much     {s(rows['CHASE'])}")
+skipped = rows["DIP"] + rows["CHASE"]
+print(f"\nOld rules vs what happened: ${-sum(skipped):+.2f}  "
+      f"({'old rules better' if sum(skipped) < 0 else 'new rules better'})")
+print("(Approximate: uses the price we actually paid vs the signal price.)")
