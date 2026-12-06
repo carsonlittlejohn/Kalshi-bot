@@ -334,6 +334,7 @@ def live_order(ticker, side, price, name=None):
 
 LIVE_SLIP_MAX  = env("LIVE_SLIP_MAX", 5)      # most cents above the signal price we'll chase a fill
 LIVE_MAX_PRICE = env("LIVE_MAX_PRICE", 95)    # never pay more than this per contract
+LIVE_MAX_ENTRY = env("LIVE_MAX_ENTRY", 85)    # Dec 5 2026: live skips signals above this AND never pays above it (86-88c lost money)
 LIVE_RETRIES   = env("LIVE_RETRIES", 20)      # extra tries in the same window if the first order got nothing
 LIVE_MIRROR    = env("LIVE_MIRROR", True)    # True = copy the paper trades exactly: never skip a signal, chase the fill
 NOW = {"dist": None, "secs_left": None}       # BTC vs target right now (updated every poll)
@@ -344,6 +345,9 @@ def live_group_order(tk, side, px, names, t0):
     Anything that doesn't fill is kept 'pending' and retried on later polls while the price is still OK."""
     if not live_hours_ok():
         state["live_status"] = f"outside trading hours ({LIVE_HOURS} Central) · paper keeps running"
+        return
+    if px is not None and px > LIVE_MAX_ENTRY:
+        state["live_status"] = f"skipped · signal {px:.0f}¢ is above the {int(LIVE_MAX_ENTRY)}¢ live max (paper still takes it)"
         return
     if not live_can_trade():
         return
@@ -401,7 +405,7 @@ def live_try_fill(key, ask):
     count = sum(pend["need"].values())
     if count <= 0:
         live_pending.pop(key, None); return
-    cap = min(int(LIVE_MAX_PRICE), int(round(pend["sig"])) + int(LIVE_SLIP_MAX))
+    cap = min(int(LIVE_MAX_PRICE), int(LIVE_MAX_ENTRY), int(round(pend["sig"])) + int(LIVE_SLIP_MAX))
     try:                                           # use the real-time book, not the lagging market list
         ya, na, qty, rawbook = live_book(tk)
         bask = ya if side == "yes" else na
